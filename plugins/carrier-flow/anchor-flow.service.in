@@ -1,0 +1,22 @@
+# anchor-core: server of the probe "data flows" (CONTRACT §10 item 5). Bound to the carrier address: reachable only
+# through the carrier (the core filter opens the port on the carrier interfaces). A site checks its wrapped carrier with
+# `anchor-flow check @LISTEN@ --bytes N`: at least 64 KiB each way, a stall after the first kilobytes is red.
+[Unit]
+Description=anchor-core: probe "data flows" of the carrier
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/anchor-core/anchor-flow serve --listen @LISTEN@ --max-bytes @MAX@ --stall @STALL@ --freebind
+Restart=always
+RestartSec=5
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

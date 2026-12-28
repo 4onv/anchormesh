@@ -1,0 +1,4 @@
+{
+ "carrier_flow.install.ok": "[apply] carrier-flow: сервер пробы anchor-flow.service запущен",
+ "carrier_flow.remove.ok": "[remove] carrier-flow: сервер пробы снят"
+}

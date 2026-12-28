@@ -1,0 +1,17 @@
+# @HEADER@
+# See @NAME@.socket. systemd-socket-proxyd ships with systemd, no packages are installed; the upstream name
+# is resolved on every connection — an address change is picked up without editing the unit.
+[Unit]
+Description=@NAME@: TCP relay to @TO@
+Requires=@NAME@.socket
+After=@NAME@.socket
+
+[Service]
+ExecStart=/lib/systemd/systemd-socket-proxyd --connections-max=@MAXCONN@ @UPSTREAM@
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+RestrictAddressFamilies=@AF@

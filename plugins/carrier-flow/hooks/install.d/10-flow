@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# carrier-flow install: the unit of the probe server (re)started.
+set -euo pipefail
+. "${ANCHOR_MESSAGES:-/usr/local/lib/anchor-core/messages.sh}" 2>/dev/null || M() { echo "$1"; }
+systemctl daemon-reload
+systemctl enable anchor-flow.service >/dev/null 2>&1
+systemctl restart anchor-flow.service
+for _ in $(seq 1 20); do systemctl is-active -q anchor-flow.service && break; sleep 0.5; done
+M carrier_flow.install.ok

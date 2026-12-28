@@ -1,0 +1,8 @@
+#!/bin/sh
+# anchormesh: removal stops and disables the agent; the state /etc/anchormesh stays (anchormesh leave first to take
+# the site out of the cluster). An upgrade keeps the service running.
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+[ "${1:-}" = upgrade ] && exit 0
+/etc/init.d/anchormesh-agent stop 2>/dev/null
+/etc/init.d/anchormesh-agent disable 2>/dev/null
+exit 0

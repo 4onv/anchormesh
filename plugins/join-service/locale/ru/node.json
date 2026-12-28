@@ -1,0 +1,12 @@
+{
+ "join_service.install.ok": "[apply] join-service: anchormesh serve работает от {user}, состояние {state}",
+ "join_service.verify.user": "anchormesh serve работает от {user} (uid {uid}), не от root",
+ "join_service.verify.listeners": "слушатели {have}(нужно {want}) — без 0.0.0.0, наружу ничего",
+ "join_service.verify.filter": "порт членов {port} открыт только на интерфейсе несущей",
+ "join_service.install.kept": "[apply] join-service: у службы ничего не изменилось — anchormesh serve работает дальше (пользователь {user}, состояние {state})",
+ "join_service.install.wait": "[apply] join-service: anchormesh serve не запущен — {reason}; юнит установлен и выключен, следующий apply его запустит (состояние {state})",
+ "join_service.wait.no_product": "на узле нет продукта ({exec})",
+ "join_service.wait.no_state": "там нет состояния кластера (его принесут anchormesh init, join или restore)",
+ "join_service.install.failed": "[apply] join-service: anchormesh serve не запустился (состояние {state}) — последние строки его журнала выше",
+ "join_service.install.stamp": "[apply] join-service: отпечаток кода не сохранён ({stamp}): при следующем apply служба будет перезапущена"
+}

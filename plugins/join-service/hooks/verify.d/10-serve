@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# join-service verify: the service runs as its own user (not root), listens only on the loopback public listener and
+# the carrier member listener, the filter does not open the member port on the uplink.
+set -uo pipefail
+. /etc/anchor-core/env.sh
+. /usr/local/lib/anchor-core/messages.sh 2>/dev/null || M() { echo "$1"; }
+rc=0
+row() { if [ "$1" = 0 ]; then echo "ok   $2"; else echo "FAIL $2"; rc=1; fi; }
+pid=$(systemctl show -p MainPID --value anchormesh-serve.service)
+uid=$(ps -o uid= -p "${pid:-0}" 2>/dev/null | tr -d ' ')
+[ -n "$uid" ] && [ "$uid" != 0 ] && [ "$(id -un "$uid" 2>/dev/null)" = "$JOIN_USER" ]
+row $? "join/user: $(M join_service.verify.user user "$JOIN_USER" uid "${uid:-?}")"
+# every TCP listener on the two ports of the service (no -p: it needs ptrace rights over the service user)
+pp=${JOIN_PUBLIC##*:}; mp=${JOIN_MEMBER##*:}
+have=$(ss -Hltn 2>/dev/null | awk -v a=":$pp" -v b=":$mp" '{n=$4; if (substr(n, length(n)-length(a)+1) == a || substr(n, length(n)-length(b)+1) == b) print n}' | sort | tr '\n' ' ')
+want=$(printf '%s\n' "$JOIN_PUBLIC" "$JOIN_MEMBER" | sort | tr '\n' ' ')
+[ "$have" = "$want" ]
+row $? "join/listeners: $(M join_service.verify.listeners have "${have:-none}" want "$want")"
+nft list chain inet anchor_core input 2>/dev/null | grep -E "dport $mp( |$)" | grep -qv 'iifname "' ; [ $? != 0 ]
+row $? "join/filter: $(M join_service.verify.filter port "$mp")"
+exit $rc

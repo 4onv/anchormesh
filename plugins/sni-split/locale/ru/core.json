@@ -1,0 +1,18 @@
+{
+ "sni_split.err.door_obj": "door: объект, сейчас только поле sni_split",
+ "sni_split.err.obj": "door.sni_split: объект {door_listen, backend, [names], [backend_proxy_protocol]}",
+ "sni_split.err.field": "door.sni_split: поле {field} вне схемы ({keys})",
+ "sni_split.who.door": "дверь http за разделом SNI",
+ "sni_split.who.backend": "бэкенд раздела SNI",
+ "sni_split.err.local": "door.sni_split.{key}: только 127.0.0.1:<порт 1024–65535> (наружу — один :443 раздела)",
+ "sni_split.err.same_port": "door.sni_split: door_listen и backend — один порт",
+ "sni_split.err.names": "door.sni_split.names: список DNS-имён (дополнительные имена двери; «*.зона» — одна метка в зоне)",
+ "sni_split.err.bpp": "door.sni_split.backend_proxy_protocol: true/false",
+ "sni_split.err.no_listen": "nginx-anchor.conf: не найден блок listen 443 — door.sni_split не наложить",
+ "sni_split.stream.head": "# anchor-core: раздел :443 опоры {node} по SNI (door.sni_split) — рендер provision-anchor, руками не править.",
+ "sni_split.stream.what": "# Имена двери и пустой SNI -> http-дверь (TLS, WSS несущей); прочее -> бэкенд.",
+ "sni_split.stream.needs": "# Нужен libnginx-mod-stream (50-mod-stream.conf грузит модуль раньше этого файла). Откат — README anchor-core.",
+ "sni_split.stream.pp": "# PROXY protocol: дверь (и бэкенд при backend_proxy_protocol) видит настоящий адрес клиента",
+ "sni_split.stream.backend_nopp": "# бэкенд без PROXY protocol: внутренний шаг снимает заголовок (адрес клиента у бэкенда — 127.0.0.1)",
+ "sni_split.http.listen": "# door.sni_split: снаружи :443 держит nginx stream (раздел по SNI), сюда — имена двери"
+}

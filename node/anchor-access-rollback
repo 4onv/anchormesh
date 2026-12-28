@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# anchor-access-rollback - management access safety net (anchor-core). Armed by apply.sh with a systemd-run timer
+# BEFORE the filter and sshd change; provision-anchor disarms it from a NEW ssh connection after the apply.
+# Not disarmed (the new login failed) - after rollback_s seconds: drop the anchor_core tables, disable their
+# autostart and bring sshd back without the anchor-core hardening.
+# (bash: the node message catalog messages.sh is bash; the rest of the script is plain POSIX sh)
+. "${ANCHOR_MESSAGES:-/usr/local/lib/anchor-core/messages.sh}" 2>/dev/null || M() { printf '%s\n' "$1"; }
+logger -t anchor-core "$(M node.rollback.start)"
+systemctl disable anchor-core-firewall.service 2>/dev/null
+nft delete table inet anchor_core 2>/dev/null
+nft delete table ip anchor_core_nat 2>/dev/null
+if [ -f /etc/ssh/sshd_config.d/10-anchor-core.conf ]; then
+  mv /etc/ssh/sshd_config.d/10-anchor-core.conf /etc/ssh/sshd_config.d/10-anchor-core.conf.rolled-back
+  sshd -t && systemctl reload ssh
+fi
+echo "$(date -Is) rollback done" >> /var/lib/anchor-core/access-rollback.log

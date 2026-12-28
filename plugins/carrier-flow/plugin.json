@@ -1,0 +1,6 @@
+{
+ "name": "carrier-flow",
+ "about": "The probe \"data flows\" of the carrier (CONTRACT §10 item 5), shipped with the core and attached by itself when the row has carrier.flow: the server anchor-flow bound to the carrier address (unit anchor-flow.service, unprivileged), its port opened in the core filter on the carrier interfaces only, the eye check that moves carrier.flow.bytes (at least 64 KiB) each way. A site checks its wrapped carrier with the same tool (anchor-flow check). Without the field the plugin is not attached and the render is unchanged.",
+ "render": "render.py",
+ "phases": ["install", "remove"]
+}

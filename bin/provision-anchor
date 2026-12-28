@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""provision-anchor - an interconnect anchor node from its node row in one command (anchor-core).
+
+    provision-anchor check   --node F [--plugin D ...]            validate the node row (code 1 on errors)
+    provision-anchor render  --node F [--plugin D ...] OUT        render the bundle into directory OUT (installs nothing)
+    provision-anchor apply   --node F [--plugin D ...]            render -> node -> apply.sh -> disarm the access
+                                                                  safeguard over a new login -> verify
+    provision-anchor verify  --node F [--plugin D ...]            node eye (all planes) + verify hooks of plugins
+    provision-anchor probe   --node F [--plugin D ...]            live requests to the planes FROM THE ADMIN MACHINE:
+                                                                  carrier WG inside WSS, direct UDP WG of the service
+                                                                  channel, a leg into the receiver, relays, the board,
+                                                                  the isolation namespace (sudo is needed for a temporary
+                                                                  WG); door certificate - trusted CA for tls.name, mode
+                                                                  pushed, >= 14 days left (tls/trusted); external probes
+                                                                  of plugins
+    provision-anchor isolation --node F                          isolation test: from the plugin namespace nothing of
+                                                                  ours is reachable - host services on all its addresses,
+                                                                  127/8, private/CGNAT/link-local, deny_extra,
+                                                                  isolation.test_targets, tcp/25, IPv6 (anchor-isolation-test)
+    provision-anchor remove  --node F [--plugin D ...]            remove everything installed (plugin remove hooks first)
+    provision-anchor status  --node F [--json] [--watchers W]     read-only summary of the node (CONTRACT §7): every
+                                                                  carrier and link (handshake, rx/tx, wstunnel, Babel
+                                                                  neighbour and its cost), proto babel routes against
+                                                                  the mode, eye verdict; every row carries the watcher id
+                                                                  from the watcher registry W (covers), no watcher - code 2
+
+Common options: --secrets DIR (default ~/secrets/anchors/<node>), --artifacts DIR (~/.cache/anchor-core/artifacts),
+--wb FILE (pulse board code), --no-board (render/apply without the pulse board, as if the row had board: null),
+--site DIR (site settings: language, defaults; $ANCHOR_SITE,
+else ~/.config/anchor-core/site). Defaults of --secrets/--artifacts/--wb may be overridden by the site settings.
+Access safeguard: apply.sh arms a rollback timer of the filter and sshd on the node (firewall.rollback_s); only a NEW
+ssh connection after the apply disarms it. If login fails, the node restores the previous access by itself after
+rollback_s.
+"""
+import argparse
+import ipaddress
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import anchor_core as ac  # noqa: E402
+from anchor_i18n import T  # noqa: E402
+
+SSHO = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", "-o", "ServerAliveInterval=15"]
+
+
+def ssh(node, cmd, inp=None, timeout=600, tries=3):
+    last = None
+    for i in range(tries):
+        p = subprocess.run(["ssh", *SSHO, node["ssh"], cmd], input=inp, capture_output=True, text=True, timeout=timeout)
+        if p.returncode != 255:
+            return p
+        last = p
+        time.sleep(3 * (i + 1))
+    return last
+
+
+def ctx(a):
+    """Node row, its plugins (--plugin and the row field `plugins`), secrets directory; language and site settings
+    (--site / $ANCHOR_SITE / ~/.config/anchor-core/site) are set up before any output."""
+    site = ac.load_site(a.site)
+    ac.setup_locale(site)          # core + site catalogs first: errors of plugin lookup are already localized
+    node = ac.load_node(a.node)
+    if getattr(a, "no_board", False):   # --no-board: the row renders and applies without the pulse board
+        node["board"] = None
+    plugins = ac.resolve_plugins(node, a.plugin, site)
+    ac.setup_locale(site, plugins)
+    a.registry_fields = site.get("registry_fields", [])
+    d = site.get("defaults", {})
+    sdir = os.path.expanduser(a.secrets or d.get("secrets", "~/secrets/anchors/{name}").format(name=node["name"]))
+    a.artifacts = a.artifacts or d.get("artifacts", "~/.cache/anchor-core/artifacts")
+    a.wb = a.wb or d.get("wb", "/usr/local/lib/witness-board/witness-board")
+    return node, plugins, sdir
+
+
+def cmd_check(a):
+    node, plugins, _ = ctx(a)
+    errs = ac.validate(node, plugins=plugins, registry_fields=a.registry_fields)
+    for e in errs:
+        print(T("cli.check.error", err=e))
+    loaded = {p["namespace"] for p in plugins}
+    for k, v in node.items():
+        if not k.startswith("_") and k not in ac.CORE_KEYS and k not in loaded and isinstance(v, dict):
+            print(T("cli.check.skipped", ns=repr(k)))
+    print(T("cli.check.summary", name=node["name"], verdict=T("cli.check.valid") if not errs else T("cli.check.invalid"),
+            plugins=", ".join(p["name"] for p in plugins) or T("cli.check.no_plugins")))
+    return 1 if errs else 0
+
+
+def do_render(a, out):
+    node, plugins, sdir = ctx(a)
+    s = ac.render(node, sdir, os.path.expanduser(a.artifacts), plugins, out, a.wb, a.registry_fields)
+    if ac.has_board(node):
+        s["witness-board_sha256"] = ac.sha256(a.wb)
+    return node, plugins, s
+
+
+def cmd_render(a):
+    _, _, s = do_render(a, a.out)
+    print(json.dumps(s, ensure_ascii=False))
+    return 0
+
+
+def cmd_apply(a):
+    with tempfile.TemporaryDirectory(prefix="anchor-bundle-") as td:
+        out = os.path.join(td, "b")
+        node, plugins, s = do_render(a, out)
+        print(f"[render] {json.dumps(s, ensure_ascii=False)}")
+        tar = subprocess.run(["tar", "czf", "-", "-C", out, "."], capture_output=True, check=True).stdout
+    remote = ("set -e; umask 077; rm -rf /root/anchor-bundle; mkdir -m 0700 /root/anchor-bundle; "
+              "tar xzf - -C /root/anchor-bundle; rc=0; bash /root/anchor-bundle/apply.sh || rc=$?; "
+              "rm -rf /root/anchor-bundle; exit $rc")
+    p = subprocess.run(["ssh", *SSHO, node["ssh"], remote], input=tar, capture_output=True, timeout=1200)
+    sys.stdout.write(p.stdout.decode(errors="replace"))
+    sys.stderr.write(p.stderr.decode(errors="replace"))
+    if p.returncode != 0:
+        print(T("cli.apply.failed", code=p.returncode, rollback=node.get("firewall", {}).get("rollback_s", 300)))
+        return 1
+    # only a NEW connection disarms the safeguard: it proves that key login through the new filter works
+    time.sleep(2)
+    q = ssh(node, "systemctl stop anchor-access-rollback.timer && echo DISARMED; "
+                  "systemctl is-active anchor-core-firewall.service", timeout=60, tries=4)
+    if q is None or "DISARMED" not in (q.stdout or ""):
+        print(T("cli.apply.not_confirmed"))
+        return 1
+    print(T("cli.apply.confirmed"))
+    return cmd_verify(a)
+
+
+def cmd_verify(a):
+    node, plugins, _ = ctx(a)
+    p = ssh(node, ac.VERIFY_SH, timeout=300)   # the same text as `anchormesh verify` on the node
+    sys.stdout.write(p.stdout)
+    sys.stderr.write(p.stderr)
+    return p.returncode
+
+
+# ------------------------------------------------------------------------------------- probe (from outside)
+class Probe:
+    def __init__(self):
+        self.rows = []
+
+    def add(self, plane, ok, msg):
+        self.rows.append((plane, ok, msg))
+        print(f"{'ok  ' if ok else 'FAIL'} {plane}: {msg}", flush=True)
+
+
+def wg_pub(priv):
+    return subprocess.run(["wg", "pubkey"], input=priv + "\n", capture_output=True, text=True, check=True).stdout.strip()
+
+
+def sudo(*argv, check=True, inp=None):
+    return subprocess.run(["sudo", "-n", *argv], capture_output=True, text=True, check=check, input=inp)
+
+
+def temp_wg(tag, priv, peer_pub, endpoint, my_addr, peer_ip):
+    """Temporary WG for a probe: the interface is created in the root namespace (its UDP socket stays there), the
+    interface with its address is moved to a separate namespace - routes and filter of the machine are not touched.
+    Returns (ok, ping output)."""
+    ns, ifc = f"apr-{tag}", f"apr{tag}"
+    keyf = tempfile.NamedTemporaryFile("w", delete=False)
+    try:
+        keyf.write(priv + "\n")
+        keyf.close()
+        sudo("ip", "link", "add", ifc, "type", "wireguard")
+        sudo("wg", "set", ifc, "private-key", keyf.name, "peer", peer_pub, "endpoint", endpoint,
+             "allowed-ips", f"{peer_ip}/32", "persistent-keepalive", "5")
+        sudo("ip", "netns", "add", ns)
+        sudo("ip", "link", "set", ifc, "netns", ns)
+        sudo("ip", "-n", ns, "addr", "add", my_addr, "dev", ifc)
+        sudo("ip", "-n", ns, "link", "set", "lo", "up")
+        sudo("ip", "-n", ns, "link", "set", ifc, "up")
+        sudo("ip", "-n", ns, "route", "add", f"{peer_ip}/32", "dev", ifc)
+        r = sudo("ip", "netns", "exec", ns, "ping", "-c", "4", "-i", "0.5", "-W", "3", peer_ip, check=False)
+        hs = sudo("ip", "netns", "exec", ns, "wg", "show", ifc, "latest-handshakes", check=False).stdout.split()
+        tail = [x for x in r.stdout.splitlines() if "packets transmitted" in x or "rtt" in x]
+        return r.returncode == 0, (T("cli.probe.hs_yes") if len(hs) > 1 and hs[1] != "0" else T("cli.probe.hs_no")) \
+            + "; " + " | ".join(tail)
+    finally:
+        os.unlink(keyf.name)
+        sudo("ip", "netns", "del", ns, check=False)
+        sudo("ip", "link", "del", ifc, check=False)
+
+
+TLS_MIN_DAYS = 14
+
+
+def tls_trusted(pr, node):
+    """The :443 door serves a certificate verified by the system CA store for the name tls.name (self-signed fails)
+    with at least TLS_MIN_DAYS days left."""
+    import socket
+    import ssl
+    name = node.get("tls", {}).get("name", node["host"])
+    mode = node.get("tls", {}).get("mode", "self-signed")
+    ctx_ = ssl.create_default_context()
+    try:
+        with socket.create_connection((node["public_ipv4"], 443), timeout=15) as s, \
+                ctx_.wrap_socket(s, server_hostname=name) as t:
+            cert = t.getpeercert()
+    except ssl.SSLCertVerificationError as e:
+        pr.add("tls/trusted", False, T("cli.probe.tls_unverified", name=name, err=e.verify_message, mode=mode))
+        return
+    except OSError as e:
+        pr.add("tls/trusted", False, T("cli.probe.tls_no_answer", name=name, ip=node["public_ipv4"], err=e))
+        return
+    issuer = ", ".join(f"{k}={v}" for rdn in cert.get("issuer", ()) for k, v in rdn)
+    left = (ssl.cert_time_to_seconds(cert["notAfter"]) - time.time()) / 86400
+    pr.add("tls/trusted", left >= TLS_MIN_DAYS and mode == "pushed",
+           T("cli.probe.tls_ok", name=name, issuer=issuer, not_after=cert["notAfter"], days=int(left),
+             min=TLS_MIN_DAYS, mode=mode))
+
+
+def cmd_probe(a):
+    node, plugins, sdir = ctx(a)
+    pr = Probe()
+    host, ip = node["host"], node["public_ipv4"]
+    c = node["carrier"]
+    path = ac.secret(node, c["path"], sdir)
+    # 1. door: the carrier path reaches wstunnel, everything else is 404
+    for url, want, name in ((f"https://{host}/{path}", "400", "door/wss-path"), (f"https://{host}/", "404", "door/root")):
+        r = subprocess.run(["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", "--retry", "2", "--retry-all-errors",
+                            "-m", "15", "--resolve", f"{host}:443:{ip}", url], capture_output=True, text=True)
+        pr.add(name, r.stdout == want, T("cli.probe.http", code=r.stdout or T("cli.probe.no_answer"), want=want))
+    # 1a. door certificate: chain to a trusted CA and the name (not self-signed), expiry
+    tls_trusted(pr, node)
+    # 2. carrier: real WG inside WSS - wstunnel client + a temporary carrier peer
+    pb = c["probe"]
+    anchor_pub = wg_pub(ac.secret(node, c["private_key"], sdir))
+    carrier_ip = str(ipaddress.IPv4Interface(c["address"]).ip)
+    lp = 51890 + os.getpid() % 50
+    wst = subprocess.Popen(["wstunnel", "client", "-L", f"udp://127.0.0.1:{lp}:127.0.0.1:{c['listen_port']}?timeout_sec=0",
+                            "--http-upgrade-path-prefix", path, "--log-lvl", "WARN", f"wss://{host}:443"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    # the reply to the probe address goes back through the carrier even when a wider route of the interconnect lives on
+    # another interface of the host (e.g. a /24 of the interconnect on wg0) - a host route for the time of the probe
+    add = ssh(node, f"wg set {c['wg_if']} peer {pb['public_key']} allowed-ips {pb['address']} && "
+                    f"ip route replace {pb['address']} dev {c['wg_if']}", timeout=30)
+    try:
+        time.sleep(2)
+        if add is None or add.returncode != 0:
+            pr.add("carrier/wg-in-wss", False, T("cli.probe.peer_not_added"))
+        else:
+            ok, msg = temp_wg("c", ac.secret(node, pb["private_key"], sdir), anchor_pub, f"127.0.0.1:{lp}",
+                              pb["address"], carrier_ip)
+            pr.add("carrier/wg-in-wss", ok, T("cli.probe.carrier", host=host, wg_if=c["wg_if"], ip=carrier_ip, msg=msg))
+    finally:
+        wst.terminate()
+        ssh(node, f"ip route del {pb['address']} dev {c['wg_if']} 2>/dev/null; wg set {c['wg_if']} peer {pb['public_key']} remove", timeout=30)
+    left = ssh(node, f"wg show {c['wg_if']} peers", timeout=30)
+    pr.add("carrier/probe-peer-removed", left is not None and pb["public_key"] not in left.stdout, T("cli.probe.peer_removed"))
+    # 3. service channel: direct UDP WG admin -> node
+    if "service" in node:
+        s = node["service"]
+        peer = s["peers"][0]
+        svc_ip = str(ipaddress.IPv4Interface(s["address"]).ip)
+        if subprocess.run(["ip", "link", "show", s["wg_if"]], capture_output=True).returncode == 0:
+            # the admin holds a permanent end of the channel (wg-quick@<wg_if>): a temporary interface with the same
+            # key would hijack the session - probe the permanent channel itself
+            r = subprocess.run(["ping", "-c", "4", "-i", "0.5", "-W", "3", svc_ip], capture_output=True, text=True)
+            tail = [x for x in r.stdout.splitlines() if "packets transmitted" in x or "rtt" in x]
+            pr.add("service/wg-udp-direct", r.returncode == 0,
+                   T("cli.probe.svc_permanent", wg_if=s["wg_if"], ip=ip, port=s["listen_port"], svc_ip=svc_ip,
+                     tail=" | ".join(tail)))
+        else:
+            ok, msg = temp_wg("s", ac.secret(node, peer["private_key"], sdir), wg_pub(ac.secret(node, s["private_key"], sdir)),
+                              f"{ip}:{s['listen_port']}", peer["allowed_ips"][0], svc_ip)
+            pr.add("service/wg-udp-direct", ok, f"udp {ip}:{s['listen_port']} -> {s['wg_if']} {svc_ip}: {msg}")
+    # 4. leg receiver: a real ssh -R leg with the probe key, the admin's sshd banner comes back through it
+    k = node["revtun"]["keys"][0]
+    lport = k["listen"][0]
+    with tempfile.NamedTemporaryFile("w", delete=False) as kf:
+        kf.write(ac.secret(node, k["private_key"], sdir) + "\n")
+    os.chmod(kf.name, 0o600)
+    leg = subprocess.Popen(["ssh", *SSHO, "-i", kf.name, "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
+                            "-N", "-R", f"127.0.0.1:{lport}:127.0.0.1:22", f"{node['revtun']['user']}@{host}"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        time.sleep(5)
+        r = ssh(node, f"timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{lport}; IFS= read -r -t 8 l <&3; echo \"$l\"'", timeout=30)
+        line = (r.stdout if r else "").strip()
+        pr.add("revtun/leg", line.startswith("SSH-") and leg.poll() is None,
+               T("cli.probe.revtun_leg", port=lport, user=node["revtun"]["user"], line=repr(line[:40])))
+        sh = subprocess.run(["ssh", *SSHO, "-i", kf.name, "-o", "IdentitiesOnly=yes", f"{node['revtun']['user']}@{host}", "id"],
+                            capture_output=True, text=True, timeout=30)
+        pr.add("revtun/no-shell", "uid=" not in sh.stdout, T("cli.probe.revtun_no_shell"))
+    finally:
+        leg.terminate()
+        os.unlink(kf.name)
+    # 5. core relays: SSH banner through the public port of the node
+    for rl in node.get("relays", []):
+        line = ""
+        for _ in range(3):
+            r = subprocess.run(["timeout", "15", "bash", "-c", f"exec 3<>/dev/tcp/{ip}/{rl['port']}; IFS= read -r -t 10 l <&3; echo \"$l\""],
+                               capture_output=True, text=True)
+            line = r.stdout.strip()
+            if line.startswith("SSH-"):
+                break
+            time.sleep(3)
+        pr.add(f"relays/{rl['name']}", line.startswith("SSH-"), f"{ip}:{rl['port']} -> {rl['upstream']}: {line[:40]!r}")
+    # 6. pulse board from outside + the eye beat on it (the board is optional: none in the row - nothing to probe)
+    if ac.has_board(node):
+        bp = node["board"].get("port", 8447)
+        burl = node["board"].get("url") or f"https://{ip}:{bp}"   # board.url: a host board behind its own address
+        tok = ac.secret(node, node["board"]["read_token"], sdir)
+        r = subprocess.run(["curl", "-sk", "-m", "15", "--retry", "2", "--retry-all-errors",
+                            "-H", f"Authorization: Bearer {tok}", f"{burl}/board"], capture_output=True, text=True)
+        try:
+            bd = json.loads(r.stdout)
+            beat = bd.get("beats", {}).get(f"net:anchor-eye@{node['name']}", {})
+            pr.add("board/board", bd.get("board") == node["name"] and float(beat.get("age_s", 1e9)) < 300,
+                   T("cli.probe.board", board=bd.get("board"), age=int(float(beat.get("age_s", -1))),
+                     n=len(bd.get("beats", {}))))
+        except ValueError:
+            pr.add("board/board", False, T("cli.probe.not_json", text=repr(r.stdout[:80])))
+    # 7. on the node: Gatus, eye, isolation namespace
+    r = ssh(node, f"curl -s -m 10 http://{node['gatus'].get('listen', '127.0.0.1:8480')}/api/v1/endpoints/statuses; echo; "
+                  "cat /var/lib/anchor-core/eye/summary.json; echo; "
+                  f"echo; echo '--- ip -n {node['isolation']['netns']} route'; ip -n {node['isolation']['netns']} -4 route; "
+                  f"ip -n {node['isolation']['netns']} -6 route; ip -n {node['isolation']['netns']} -br addr", timeout=120)
+    out = r.stdout if r else ""
+    parts = out.split("\n", 1)
+    try:
+        st = json.loads(parts[0])
+        last = [(e["group"], e["name"], (e.get("results") or [{}])[-1].get("success")) for e in st]
+        bad = [f"{g}/{n}" for g, n, s in last if s is not True]
+        pr.add("gatus/statuses", not bad and len(last) > 0,
+               T("cli.probe.gatus", n=len(last), bad=len(bad)) + (f": {', '.join(bad)}" if bad else ""))
+    except (ValueError, KeyError):
+        pr.add("gatus/statuses", False, T("cli.probe.gatus_no_api", text=repr(parts[0][:80])))
+    try:
+        sm = json.loads(parts[1].split("\n--- ip -n")[0])
+        pr.add("eye/summary", not sm["failed"] and time.time() - sm["at"] < 300,
+               T("cli.probe.eye", ok=sm["ok"], total=sm["total"], age=int(time.time() - sm["at"]))
+               + (T("cli.probe.eye_failed", failed=sm["failed"]) if sm["failed"] else ""))
+    except (ValueError, KeyError, IndexError):
+        pr.add("eye/summary", False, T("cli.probe.no_summary"))
+    print(out[out.find("--- ip -n"):] if "--- ip -n" in out else T("cli.probe.no_ip_output"), flush=True)
+    # 8. external probes of plugins
+    for p in plugins:
+        gen = os.path.join(p["_dir"], p.get("probe_external", "bin/probe-external"))
+        if os.access(gen, os.X_OK):
+            r = subprocess.run([gen], input=json.dumps(ac.public(node)), capture_output=True, text=True, timeout=300)
+            for line in r.stdout.splitlines():
+                print(f"     [{p['name']}] {line}")
+            pr.add(f"plugin/{p['name']}", r.returncode == 0, T("cli.probe.plugin_external", code=r.returncode))
+    bad = [x for x in pr.rows if not x[1]]
+    print(T("cli.probe.total", name=node["name"], ok=len(pr.rows) - len(bad), total=len(pr.rows))
+          + (T("cli.total.failures", list=", ".join(x[0] for x in bad)) if bad else ""))
+    return 1 if bad else 0
+
+
+def cmd_isolation(a):
+    node, _, _ = ctx(a)
+    p = ssh(node, "python3 -I /usr/local/lib/anchor-core/anchor-isolation-test", timeout=900)
+    if p is None:
+        print(T("cli.isolation.no_ssh"))
+        return 1
+    sys.stdout.write(p.stdout)
+    sys.stderr.write(p.stderr)
+    return p.returncode
+
+
+# ------------------------------------------------------------------------------------- status (read-only)
+# One request to the node - a set of reads, each under its own timeout on the node, the whole request under the ssh cap.
+STATUS_REMOTE = r"""B=${ANCHOR_BABEL:-/usr/local/lib/anchor-core/anchor-babel}
+echo '## wg'; timeout 10 wg show all dump | awk -F'\t' 'NF>=8{print $1"\t"$2"\t"$4"\t"$6"\t"$7"\t"$8}'
+echo '## wst'; . /etc/anchor-core/env.sh 2>/dev/null; timeout 5 systemctl is-active "${WSS_UNIT:-wstunnel-server}.service" 2>&1
+echo '## babel'; timeout 10 python3 -I "$B" dump 2>&1 | grep -E '^(add (neighbour|route|interface)|babeld )'
+echo '## kern'; timeout 5 ip -4 route show table all proto 42; timeout 5 ip -6 route show table all proto 42
+echo '## eye'; timeout 5 cat /var/lib/anchor-core/eye/summary.json 2>/dev/null | tr -d '\n'; echo
+echo '## end'"""
+STATUS_FRESH_HS = 180       # an older handshake - the carrier is silent
+STATUS_FRESH_EYE = 300      # the node eye beats every minute; older - the eye is not working
+
+
+def watcher_index(path):
+    """covers -> watcher id (net:<name>@<node>) from the watcher registry; a key without a watcher is absent."""
+    idx = {}
+    if not path:
+        return idx
+    with open(path) as f:
+        for w in json.load(f).get("watchers", []):
+            for c in w.get("covers", []):
+                idx.setdefault(c, f"net:{w['name']}@{w['node']}")
+    return idx
+
+
+def status_fetch(node, sdir):
+    """Raw output of the reads and how the node was reached. ANCHOR_STATUS_RUN - a command prefix instead of ssh
+    (a netns test stand)."""
+    run = os.environ.get("ANCHOR_STATUS_RUN")
+    if run:
+        p = subprocess.run([*shlex.split(run), STATUS_REMOTE], capture_output=True, text=True, timeout=60)
+        return p.stdout, T("cli.status.via_stand")
+    tries = [(node["ssh"], T("cli.status.via_public"), [])]
+    if "service" in node:   # the admin's service channel - does not depend on DNS or the interconnect; host key by the node name
+        tries.append((f"{node['ssh'].split('@')[0]}@{ipaddress.IPv4Interface(node['service']['address']).ip}",
+                      T("cli.status.via_service"),
+                      ["-o", f"HostKeyAlias={node.get('host') or node['ssh'].split('@')[-1]}"]))
+    for target, how, extra in tries:
+        for _ in range(2):
+            try:
+                p = subprocess.run(["ssh", *SSHO, *extra, "-n", target, STATUS_REMOTE], capture_output=True, text=True, timeout=45)
+            except subprocess.TimeoutExpired:
+                continue
+            if "## end" in p.stdout:
+                return p.stdout, how
+    return "", T("cli.status.via_none")
+
+
+def sections(out):
+    cur, res = None, {}
+    for ln in out.splitlines():
+        if ln.startswith("## "):
+            cur = ln[3:].strip()
+            res.setdefault(cur, [])
+        elif cur:
+            res[cur].append(ln)
+    return res
+
+
+def human(n):
+    n = float(n)
+    for i, u in enumerate(("cli.unit.b", "cli.unit.k", "cli.unit.m", "cli.unit.g")):
+        if n < 1024:
+            return f"{n:.0f}{T(u)}" if i == 0 else f"{n:.1f}{T(u)}"
+        n /= 1024
+    return f"{n:.1f}{T('cli.unit.t')}"
+
+
+def status_rows(node, out, how, now=None):
+    """Summary rows from the raw output: node:<node> (eye), babel:<node> (kernel against the mode),
+    carrier:<node>/<peer> (per peer of the carrier and of every link in carrier.links)."""
+    now = now or time.time()
+    name, c = node["name"], node["carrier"]
+    bab = c.get("babel", {})
+    mode = bab.get("mode", "observe")
+    sec = sections(out)
+    reach = bool(out)
+    rows = []
+
+    def row(key, kind, ok, msg, **kw):
+        rows.append({"key": key, "kind": kind, "ok": ok, "msg": msg, "via": how, **kw})
+
+    # node eye
+    try:
+        sm = json.loads("".join(sec.get("eye", [])) or "null")
+    except ValueError:
+        sm = None
+    if not reach:
+        row(f"node:{name}", "eye", False, T("cli.status.no_answer"))
+    elif not sm:
+        row(f"node:{name}", "eye", False, T("cli.status.no_eye_summary"))
+    else:
+        age = int(now - sm.get("at", 0))
+        ok = not sm.get("failed") and age < STATUS_FRESH_EYE
+        row(f"node:{name}", "eye", ok, T("cli.status.eye", ok=sm.get("ok"), total=sm.get("total"), age=age)
+            + (T("cli.status.eye_failed", list=", ".join(sm["failed"])) if sm.get("failed") else "")
+            + ("" if age < STATUS_FRESH_EYE else T("cli.status.eye_silent")), eye_ok=sm.get("ok"), eye_total=sm.get("total"))
+    # Babel: proto babel routes in the kernel against the mode (the same rule as anchor-babel check)
+    kern = [x for x in sec.get("kern", []) if x.strip()]
+    babel_lines = sec.get("babel", [])
+    # only routes on the interfaces of the core babeld ("add interface IF" of its dump): a cluster babeld next to the
+    # core (own port, interfaces am0*) installs proto babel routes too, they are not the core's (as anchor-babel check)
+    ifs = {x.split()[2] for x in babel_lines if x.startswith("add interface ") and len(x.split()) > 2}
+    if ifs:
+        def _dev(line):
+            w = line.split()
+            return w[w.index("dev") + 1] if "dev" in w[:-1] else None
+        kern = [x for x in kern if _dev(x) is None or _dev(x) in ifs]
+    if not reach:
+        row(f"babel:{name}", "babel", False, T("cli.status.no_data"), mode=mode)
+    elif not any(x.startswith("add ") for x in babel_lines) and any(x.startswith("babeld ") for x in babel_lines):
+        # anchor-babel prints only its error line starting with "babeld " (language-independent marker)
+        row(f"babel:{name}", "babel", False, T("cli.status.babeld_no_answer", mode=mode), mode=mode, kernel=len(kern))
+    elif mode == "standby":
+        sb = bab.get("standby", {})
+        prio = int(sb.get("kernel_priority", 0))
+        allow = {str(ipaddress.ip_network(p)) for v in sb.get("accept", {}).values() for p in v}
+        bad = []
+        for r in kern:
+            w = r.split()
+            pfx = w[0]
+            if w[0] in ("unreachable", "blackhole", "prohibit"):
+                pfx = w[1]
+            if pfx == "default" or str(ipaddress.ip_network(pfx if "/" in pfx else pfx + ("/128" if ":" in pfx else "/32"))) not in allow:
+                bad.append(T("cli.status.not_listed", route=r))
+            elif "metric" not in w or int(w[w.index("metric") + 1]) < prio:
+                bad.append(T("cli.status.metric_low", prio=prio, route=r))
+        row(f"babel:{name}", "babel", not bad, T("cli.status.standby_ok", n=len(kern), prio=prio)
+            if not bad else T("cli.status.standby_broken", list="; ".join(bad)), mode=mode, kernel=len(kern))
+    else:
+        row(f"babel:{name}", "babel", not kern,
+            T("cli.status.observe", n=len(kern)) + ("" if not kern else T("cli.status.observe_broken")),
+            mode=mode, kernel=len(kern))
+    # carriers and links: peer by peer
+    wg = {}
+    for ln in sec.get("wg", []):
+        f = ln.split("\t")
+        if len(f) == 6:
+            wg[(f[0], f[1])] = {"endpoint": f[2], "hs": int(f[3] or 0), "rx": int(f[4] or 0), "tx": int(f[5] or 0)}
+    wst = (sec.get("wst") or ["?"])[0].strip()
+    neigh, routes = {}, {}
+    for ln in babel_lines:
+        w = ln.split()
+        if ln.startswith("add neighbour") and "address" in w:
+            neigh[(w[w.index("address") + 1], w[w.index("if") + 1] if "if" in w else "")] = int(w[w.index("cost") + 1]) if "cost" in w else 65535
+        elif ln.startswith("add route") and "via" in w:
+            k = (w[w.index("via") + 1], w[w.index("if") + 1] if "if" in w else "")
+            routes.setdefault(k, []).append((w[w.index("prefix") + 1], " installed yes" in ln))
+    pub = node.get("_peer_pub", {})
+    for wgif, peer in [(c["wg_if"], p) for p in c.get("peers", [])] + \
+                      [(lk["wg_if"], p) for lk in c.get("links", []) for p in lk.get("peers", [])]:
+        key = f"carrier:{name}/{peer['name']}"
+        ll = next((a.split("/")[0] for a in peer.get("allowed_ips", []) if a.startswith("fe80:")), "")
+        if not reach:
+            row(key, "carrier", False, T("cli.status.no_data"), wg_if=wgif, peer=peer["name"])
+            continue
+        # the peer on the interface - by the key from the node row (if known) or the only peer of the interface
+        cand = [v for (i, k), v in wg.items() if i == wgif and (not pub.get(peer["name"]) or k == pub[peer["name"]])]
+        st = cand[0] if len(cand) == 1 else None
+        hs_age = int(now - st["hs"]) if st and st["hs"] else None
+        cost = neigh.get((ll, wgif))
+        nr = routes.get((ll, wgif), [])
+        inst = sum(1 for _, i in nr if i)
+        prob = []
+        if st is None:
+            prob.append(T("cli.status.no_peer", wg_if=wgif) if not cand else T("cli.status.many_peers", wg_if=wgif, n=len(cand)))
+        elif hs_age is None:
+            prob.append(T("cli.status.no_handshake"))
+        elif hs_age >= STATUS_FRESH_HS:
+            prob.append(T("cli.status.handshake_old", age=hs_age))
+        wss = bool(st and st["endpoint"].startswith("127.0.0.1:"))
+        if wss and wst != "active":
+            prob.append(f"wstunnel {wst}")
+        if cost is None:
+            prob.append(T("cli.status.babel_no_neigh", ll=ll))
+        elif cost >= 65535:
+            prob.append(T("cli.status.neigh_unreachable"))
+        elif not nr:
+            prob.append(T("cli.status.no_routes"))
+        msg = T("cli.status.carrier", wg_if=wgif, hs=hs_age if hs_age is not None else "—",
+                rx=human(st["rx"]) if st else "—", tx=human(st["tx"]) if st else "—",
+                transport="wstunnel " + wst if wss else T("cli.status.direct_udp"),
+                cost=cost if cost is not None else "—", routes=len(nr), inst=inst)
+        row(key, "carrier", not prob, msg + ("" if not prob else T("cli.status.problems", list="; ".join(prob))), wg_if=wgif, peer=peer["name"],
+            handshake_age=hs_age, rx=st["rx"] if st else None, tx=st["tx"] if st else None, wstunnel=wst if wss else None,
+            babel_cost=cost, babel_routes=len(nr), babel_installed=inst)
+    return rows
+
+
+def finish_rows(rows, idx):
+    """Attach watchers to the rows; code 2 - a row without a watcher, 1 - a failed row, 0 - all ok."""
+    code = 0
+    for r in rows:
+        r["watcher"] = idx.get(r["key"])
+        if not r["watcher"]:
+            code = 2
+        elif not r["ok"] and code == 0:
+            code = 1
+    return code
+
+
+def print_rows(rows):
+    for r in rows:
+        print(f"{'ok  ' if r['ok'] else 'FAIL'} {r['key']:<28} [{r['watcher'] or T('cli.status.no_watcher')}] ({r['via']}) {r['msg']}")
+
+
+def cmd_status(a):
+    node, _, sdir = ctx(a)
+    # peer keys - only public ones from the node row (if present), secrets are not read
+    pub = {}
+    for p in node["carrier"].get("peers", []) + [p for lk in node["carrier"].get("links", []) for p in lk.get("peers", [])]:
+        if p.get("public_key") and not str(p["public_key"]).startswith("secret:"):
+            pub[p["name"]] = p["public_key"]
+    node = {**node, "_peer_pub": pub}
+    out, how = status_fetch(node, sdir)
+    rows = status_rows(node, out, how)
+    code = finish_rows(rows, watcher_index(a.watchers or os.environ.get("ANCHOR_WATCHERS")))
+    if a.json:
+        print(json.dumps({"node": node["name"], "at": int(time.time()), "via": how,
+                          "mode": node["carrier"].get("babel", {}).get("mode", "observe"), "code": code, "rows": rows},
+                         ensure_ascii=False))
+    else:
+        print_rows(rows)
+        bad = [r["key"] for r in rows if not r["ok"]]
+        nocov = [r["key"] for r in rows if not r["watcher"]]
+        print(T("cli.status.total", name=node["name"], ok=len(rows) - len(bad), total=len(rows), via=how)
+              + (T("cli.total.failures", list=", ".join(bad)) if bad else "")
+              + (T("cli.status.total_no_watcher", list=", ".join(nocov)) if nocov else ""))
+    return code
+
+
+def cmd_remove(a):
+    node, _, _ = ctx(a)
+    p = ssh(node, "bash /usr/local/lib/anchor-core/remove.sh", timeout=300)
+    sys.stdout.write(p.stdout)
+    sys.stderr.write(p.stderr)
+    return p.returncode
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="provision-anchor", description=__doc__.split("\n")[0])
+    ap.add_argument("cmd", choices=["check", "render", "apply", "verify", "probe", "isolation", "remove", "status"])
+    ap.add_argument("out", nargs="?")
+    ap.add_argument("--node", required=True, help="node row (JSON)")
+    ap.add_argument("--plugin", action="append", default=[], help="plugin directory (repeatable)")
+    ap.add_argument("--secrets", help="secrets directory (default from the site settings, else ~/secrets/anchors/<node>)")
+    ap.add_argument("--artifacts", help="artifacts directory (default ~/.cache/anchor-core/artifacts)")
+    ap.add_argument("--wb", help="pulse board code file")
+    ap.add_argument("--no-board", action="store_true",
+                    help="render/apply the row without the pulse board (as if board were null)")
+    ap.add_argument("--site", help="site settings directory (default $ANCHOR_SITE, else ~/.config/anchor-core/site)")
+    ap.add_argument("--json", action="store_true", help="status: JSON output")
+    ap.add_argument("--watchers", help="watcher registry (watchers.json with the covers field); default $ANCHOR_WATCHERS")
+    a = ap.parse_intermixed_args(argv)
+    try:
+        ac.setup_locale(ac.load_site(a.site))   # language of the site before any output (ctx() adds plugin catalogs)
+    except ac.NodeError as e:
+        print(f"provision-anchor: {e}", file=sys.stderr)
+        return 1
+    if a.cmd == "render" and not a.out:
+        ap.error(T("cli.err.render_out"))
+    try:
+        return {"check": cmd_check, "render": cmd_render, "apply": cmd_apply, "verify": cmd_verify,
+                "probe": cmd_probe, "isolation": cmd_isolation, "remove": cmd_remove, "status": cmd_status}[a.cmd](a)
+    except ac.NodeError as e:
+        print(f"provision-anchor: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

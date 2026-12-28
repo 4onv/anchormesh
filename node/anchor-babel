@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""anchor-babel - dump and check of Babel over the carrier (babeld local-port, read-only, ::1).
+
+    anchor-babel dump [--port 33123]    neighbours and routes (babeld lines: neighbour / route / xroute)
+    anchor-babel check [--port 33123]   observe mode: babeld answers and there is no proto babel route
+                                        in the kernel (IPv4 and IPv6); prints the number of neighbours and routes
+    anchor-babel check --standby PRIO --allow P1,P2,...
+                                        standby mode: babeld answers, every proto babel route in the kernel is
+                                        in the --allow list (exact prefix) with metric >= PRIO (backup), no default
+Return code 0 - ok, 1 - failure (babeld is silent, or a route is installed in the kernel / a wrong route).
+"""
+import ipaddress
+import json
+import os
+import socket
+import subprocess
+import sys
+
+
+
+def _messages():
+    """Node message catalog (rendered by provision-anchor); dev/tests: the repo's English catalog."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    for p in (os.environ.get("ANCHOR_MESSAGES_JSON") or "/usr/local/lib/anchor-core/messages.json",
+              os.path.join(here, "..", "locale", "en", "node.json")):
+        try:
+            with open(p, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
+MSG = _messages()
+
+
+def M(key, **kw):
+    s = MSG.get(key, key)
+    return s.format(**kw) if kw else s
+
+
+# ip-route(8) route types printed before the prefix
+ROUTE_TYPES = {"unicast", "unreachable", "blackhole", "prohibit", "throw", "local", "broadcast",
+               "anycast", "multicast", "nat"}
+
+
+def dump(port):
+    s = socket.create_connection(("::1", port), timeout=5)
+    s.settimeout(5)
+    buf = b""
+
+    def until_ok():
+        nonlocal buf
+        while True:
+            lines = buf.split(b"\n")
+            for i, ln in enumerate(lines[:-1]):
+                if ln in (b"ok", b"bad", b"no"):
+                    out, buf = lines[:i], b"\n".join(lines[i + 1:])
+                    return [x.decode() for x in out]
+            d = s.recv(65536)
+            if not d:
+                raise OSError(M("node.babel.closed"))
+            buf += d
+    until_ok()                       # greeting BABEL 1.0 ... ok
+    s.sendall(b"dump\n")
+    rows = until_ok()
+    s.sendall(b"quit\n")
+    s.close()
+    return rows
+
+
+def own_routes(rows, kern):
+    """Kernel proto babel routes of THIS babeld: on one of its interfaces (dump lines "add interface IF ...").
+    Another babeld of the host (an anchormesh cluster next to the core, its own port and interfaces am0*) installs
+    proto babel routes too; they are not this babeld's and must not fail its check. A route without "dev" (an
+    unreachable route babeld keeps for a withdrawn prefix) is kept: it is judged by the rules as before. A dump
+    without interface lines (older babeld) keeps every route - the check stays as strict as it was."""
+    ifs = {r.split()[2] for r in rows if r.startswith("add interface ") and len(r.split()) > 2}
+    if not ifs:
+        return kern
+    out = []
+    for r in kern:
+        w = r.split()
+        dev = w[w.index("dev") + 1] if "dev" in w and w.index("dev") + 1 < len(w) else None
+        if dev is None or dev in ifs:
+            out.append(r)
+    return out
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "dump"
+    port = int(argv[argv.index("--port") + 1]) if "--port" in argv else 33123
+    try:
+        rows = dump(port)
+    except OSError as ex:
+        print(M("node.babel.no_answer", port=port, err=ex))
+        return 1
+    if cmd == "dump":
+        print("\n".join(rows))
+        return 0
+    neigh = [r for r in rows if r.startswith("add neighbour")]
+    routes = [r for r in rows if r.startswith("add route")]
+    inst = [r for r in routes if " installed yes" in r]
+    kern = []
+    for fam in ("-4", "-6"):
+        out = subprocess.run(["ip", fam, "route", "show", "table", "all", "proto", "42"],
+                             capture_output=True, text=True).stdout.strip()
+        kern += [x for x in out.splitlines() if x]
+    kern = own_routes(rows, kern)
+    if "--standby" in argv:
+        prio = int(argv[argv.index("--standby") + 1])
+        allow = {str(ipaddress.ip_network(a)) for a in argv[argv.index("--allow") + 1].split(",") if a}
+        bad = []
+        held = 0
+        for r in kern:
+            w = r.split()
+            # route type before the prefix: when a neighbour is lost babeld keeps the withdrawn prefix as
+            # "unreachable <prefix> proto babel metric ..." (parsing it as a prefix used to raise ValueError and
+            # fail the check because of another site's neighbour); such a route is judged by the same rules
+            if w and w[0] in ROUTE_TYPES:
+                if w[0] != "unicast":
+                    held += 1
+                w = w[1:]
+            try:
+                pfx = w[0]
+                net = None if pfx == "default" else str(ipaddress.ip_network(
+                    pfx if "/" in pfx else pfx + ("/128" if ":" in pfx else "/32")))
+                metric = int(w[w.index("metric") + 1]) if "metric" in w else None
+            except (IndexError, ValueError):
+                bad.append(M("node.babel.unparsable", line=r))
+                continue
+            if net is None or net not in allow:
+                bad.append(M("node.babel.not_allowed", line=r))
+            elif metric is None or metric < prio:
+                bad.append(M("node.babel.low_metric", prio=prio, line=r))
+        if bad:
+            print(M("node.babel.standby_broken", bad="; ".join(bad)))
+            return 1
+        hold = M("node.babel.standby_held", n=held) if held else ""
+        print(M("node.babel.standby_ok", neigh=len(neigh), routes=len(routes), kern=len(kern), held=hold, prio=prio))
+        return 0
+    if inst or kern:
+        print(M("node.babel.installs", inst=len(inst), kern=len(kern)))
+        return 1
+    print(M("node.babel.observe_ok", neigh=len(neigh), routes=len(routes)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

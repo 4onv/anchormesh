@@ -1,0 +1,12 @@
+{
+ "join_service.install.ok": "[apply] join-service: anchormesh serve runs as {user}, state {state}",
+ "join_service.verify.user": "anchormesh serve runs as {user} (uid {uid}), not root",
+ "join_service.verify.listeners": "listeners {have}(want {want}) - no wildcard, nothing public",
+ "join_service.verify.filter": "member port {port} is open only on the carrier interface",
+ "join_service.install.kept": "[apply] join-service: nothing of the service changed - anchormesh serve keeps running (user {user}, state {state})",
+ "join_service.install.wait": "[apply] join-service: anchormesh serve is not started - {reason}; the unit is installed and disabled, the next apply starts it (state {state})",
+ "join_service.wait.no_product": "no product on the node ({exec})",
+ "join_service.wait.no_state": "no cluster state there (anchormesh init, join or restore brings it)",
+ "join_service.install.failed": "[apply] join-service: anchormesh serve did not start (state {state}) - the last lines of its journal are above",
+ "join_service.install.stamp": "[apply] join-service: the fingerprint of the code could not be saved ({stamp}): the service will be restarted at the next apply"
+}

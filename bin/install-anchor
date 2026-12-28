@@ -1,0 +1,160 @@
+#!/bin/sh
+# install-anchor — an anchor of anchormesh on a clean Debian/Ubuntu node in one command (CONTRACT §7.7, "One data plane").
+#
+#   first anchor:   sh bin/install-anchor --init --name NAME --host DNS --public-ipv4 IP --cidr CIDR [options]
+#   next anchors:   sh bin/install-anchor --join TOKEN --name NAME --host DNS --public-ipv4 IP [options]
+#   again (state):  sh bin/install-anchor [--host ... ]       re-run of up with the saved options (idempotent)
+#
+# options: --artifacts DIR (binary artifacts of artifacts.json, default /var/cache/anchormesh/artifacts)
+#          --wb FILE (pulse board code, default /usr/local/lib/witness-board/witness-board)
+#          --endpoint HOST:PORT (public carrier endpoint, default PUBLIC-IPV4:LISTEN-PORT)
+#          --listen-port 51820 (carrier WireGuard UDP) --watchdog hw|softdog --uplink IF --rollback-s 300
+#          --flow-port 7948 (probe "data flows" of the carrier, carrier.flow; --no-flow - none) --cost N (babel)
+#          --no-board (anchor without the pulse board: the board code is not needed and nothing of it is installed)
+#          --dest /opt/anchormesh (where the product lives; the service user reads it) --no-apt
+#
+# Steps: 1 checks (root, systemd, apt, options, board code) — before any change; 2 packages python3 wireguard-tools
+# iproute2 (apply.sh adds the rest of the core), then the artifacts and their sha256 — before the node is touched; 3 the product into --dest,
+# readable by the service user; 4 init (first anchor) or join by the anchor token (skipped when the node has joined
+# already); 5 `anchormesh up` — the core bundle with carrier.wrap udp and carrier.flow; 6 `anchormesh verify`.
+# The access safeguard of up stays armed on purpose: from a NEW ssh session run `anchormesh confirm` within
+# --rollback-s seconds — the new login proves the management path; otherwise the filter and sshd roll back by
+# themselves (CONTRACT §6). Exit: 0 — the anchor is up and verify is green; 1 — a step failed (named); 2 — usage.
+set -u
+SRC=$(cd "$(dirname "$0")/.." && pwd)
+DEST=/opt/anchormesh
+ART=/var/cache/anchormesh/artifacts
+WB=/usr/local/lib/witness-board/witness-board
+MODE=""; TOKEN=""; NAME=""; HOST=""; PUB=""; EP=""; CIDR=""; LPORT=51820; WD=""; UPL=""; RB=""; FLOW=7948; COST=""; APT=1
+NOBOARD=0
+die() { echo "install-anchor: $1" >&2; exit "${2:-1}"; }
+step() { echo "== install-anchor: $*"; }
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--init) MODE=init; shift ;;
+		--join) MODE=join; TOKEN=${2:-}; shift 2 ;;
+		--name) NAME=$2; shift 2 ;;
+		--host) HOST=$2; shift 2 ;;
+		--public-ipv4) PUB=$2; shift 2 ;;
+		--cidr) CIDR=$2; shift 2 ;;
+		--endpoint) EP=$2; shift 2 ;;
+		--listen-port) LPORT=$2; shift 2 ;;
+		--watchdog) WD=$2; shift 2 ;;
+		--uplink) UPL=$2; shift 2 ;;
+		--rollback-s) RB=$2; shift 2 ;;
+		--flow-port) FLOW=$2; shift 2 ;;
+		--no-flow) FLOW=""; shift ;;
+		--no-board) NOBOARD=1; shift ;;
+		--cost) COST=$2; shift 2 ;;
+		--artifacts) ART=$2; shift 2 ;;
+		--wb) WB=$2; shift 2 ;;
+		--dest) DEST=$2; shift 2 ;;
+		--no-apt) APT=0; shift ;;
+		-h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		*) die "unknown option $1 (--help)" 2 ;;
+	esac
+done
+AM="$DEST/bin/anchormesh"
+joined=0; [ -f /etc/anchormesh/cluster.json ] && joined=1
+
+# --- 1. checks before any change ---------------------------------------------------------------------------------
+step "1 checks"
+[ "$(id -u)" = 0 ] || die "run as root"
+[ -d /run/systemd/system ] || die "systemd is required (the core bundle is units of systemd)"
+[ -f /etc/debian_version ] || die "Debian or Ubuntu is required (apply.sh installs the core with apt)"
+if [ $joined = 0 ]; then
+	case "$MODE" in
+		init) [ -n "$NAME" ] && [ -n "$CIDR" ] || die "--init needs --name and --cidr" 2 ;;
+		join) [ -n "$TOKEN" ] && [ -n "$NAME" ] || die "--join needs a token and --name" 2 ;;
+		*) die "a clean node needs --init (first anchor) or --join TOKEN (anchor token of a cluster anchor)" 2 ;;
+	esac
+	[ -n "$HOST" ] && [ -n "$PUB" ] || die "--host and --public-ipv4 are required" 2
+elif [ -n "$MODE" ]; then
+	echo "install-anchor: /etc/anchormesh holds a joined node already: $MODE skipped, up runs again"
+fi
+case "$FLOW" in ""|[0-9]*) ;; *) die "--flow-port: a port" 2 ;; esac
+[ -d "$ART" ] || die "artifacts directory $ART is missing (wstunnel, gatus of artifacts.json for this architecture)"
+if [ $NOBOARD = 0 ]; then
+	[ -f "$WB" ] || die "pulse board code $WB is missing (--wb, or --no-board for an anchor without the pulse board)"
+	for u in witness-board.socket witness-board.service; do
+		[ -f "$(dirname "$WB")/../systemd/$u" ] || die "pulse board unit template $(dirname "$WB")/../systemd/$u is missing"
+	done
+fi
+case "$DEST" in /root/*|/home/*) die "--dest $DEST: the service user must read the product - not under /root or /home" 2 ;; esac
+
+# --- 2. packages -------------------------------------------------------------------------------------------------
+step "2 packages python3 wireguard-tools iproute2"
+if [ $APT = 1 ]; then
+	need=""
+	for p in python3 wireguard-tools iproute2 ca-certificates; do dpkg -s $p >/dev/null 2>&1 || need="$need $p"; done
+	if [ -n "$need" ]; then
+		export DEBIAN_FRONTEND=noninteractive
+		apt-get -q update >/dev/null && apt-get -q -y install --no-install-recommends $need >/dev/null \
+			|| die "apt-get install$need failed"
+	fi
+fi
+for c in python3 wg ip; do command -v $c >/dev/null 2>&1 || die "$c is missing"; done
+step "2 artifacts of artifacts.json ($ART) and their sha256"
+arch=$(dpkg --print-architecture)
+python3 - "$SRC/artifacts.json" "$ART" "$arch" <<'PY' || die "artifacts do not match artifacts.json (above)"
+import hashlib, json, os, sys
+m, art, arch = sys.argv[1:]
+bad = []
+for n, a in json.load(open(m))["artifacts"].items():
+    if "version" not in a:
+        continue
+    f = os.path.join(art, f"{n}-{a['version']}-{arch}")
+    if not os.path.isfile(f):
+        bad.append(f"{f} missing")
+    elif a.get("arch") != arch:
+        bad.append(f"{n}: artifacts.json pins {a.get('arch')}, this node is {arch} - pin the {arch} build first")
+    elif hashlib.sha256(open(f, "rb").read()).hexdigest() != a["sha256"]:
+        bad.append(f"{f}: sha256 differs from artifacts.json")
+for b in bad:
+    print("install-anchor: artifact " + b, file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+
+# --- 3. the product ----------------------------------------------------------------------------------------------
+step "3 product into $DEST"
+if [ "$(cd "$SRC" && pwd -P)" != "$(mkdir -p "$DEST" && cd "$DEST" && pwd -P)" ]; then
+	rm -rf "$DEST.new" && mkdir -p "$DEST.new" || die "cannot write $DEST.new"
+	(cd "$SRC" && tar cf - --exclude=.git --exclude=__pycache__ --exclude=dist .) | (cd "$DEST.new" && tar xf -) \
+		|| die "copy of the product failed"
+	rm -rf "$DEST.old"; [ -d "$DEST" ] && mv "$DEST" "$DEST.old"
+	mv "$DEST.new" "$DEST" && rm -rf "$DEST.old"
+fi
+chown -R root:root "$DEST" && chmod -R go-w,a+rX "$DEST" || die "permissions of $DEST"
+
+# --- 4. init or join ---------------------------------------------------------------------------------------------
+if [ $joined = 0 ]; then
+	if [ "$MODE" = init ]; then
+		step "4 init $NAME (first anchor, carrier $CIDR)"
+		"$AM" init --name "$NAME" --endpoint "${EP:-$PUB:$LPORT}" --cidr "$CIDR" --listen-port "$LPORT" \
+			${COST:+--cost "$COST"} || die "step 4: init failed"
+	else
+		step "4 join $NAME by the anchor token"
+		"$AM" join "$TOKEN" --name "$NAME" --endpoint "${EP:-$PUB:$LPORT}" --listen-port "$LPORT" \
+			${COST:+--cost "$COST"} || die "step 4: join failed"
+	fi
+else
+	step "4 init/join: the node has joined already"
+fi
+
+# --- 5. up -------------------------------------------------------------------------------------------------------
+step "5 up (core bundle: carrier.wrap udp${FLOW:+, carrier.flow port $FLOW}$([ $NOBOARD = 1 ] && echo ", no pulse board"))"
+"$AM" up ${HOST:+--host "$HOST"} ${PUB:+--public-ipv4 "$PUB"} ${UPL:+--uplink "$UPL"} ${WD:+--watchdog "$WD"} \
+	--artifacts "$ART" --wb "$WB" ${RB:+--rollback-s "$RB"} ${FLOW:+--flow-port "$FLOW"} \
+	$([ $NOBOARD = 1 ] && echo --no-board) || die "step 5: up failed"
+
+# --- 6. verify ---------------------------------------------------------------------------------------------------
+step "6 verify"
+"$AM" verify; rc=$?
+rb=$(python3 -c 'import json; print(json.load(open("/etc/anchormesh/up.json")).get("rollback_s", 300))' 2>/dev/null || echo 300)
+echo
+echo "install-anchor: anchor $(python3 -c 'import json; print(json.load(open("/etc/anchormesh/cluster.json")).get("self", "?"))' 2>/dev/null) installed, verify exit $rc"
+echo "install-anchor: ACCESS SAFEGUARD ARMED - from a NEW ssh session run '$AM confirm' within ${rb}s;"
+echo "                otherwise the core filter and sshd roll back by themselves."
+echo "install-anchor: next anchor - '$AM token anchor --name NAME' here, then install-anchor --join TOKEN there;"
+echo "                a site - '$AM token site --name NAME --prefix CIDR', then on the site: anchormesh join TOKEN."
+exit $rc

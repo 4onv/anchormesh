@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# Anchormesh demo on one machine, containers only (docker; `sudo -n docker` if the user cannot reach the socket).
+#
+#   demo/anchormesh-demo up        two anchors from clean systems (init, join), two sites (Linux, OpenWrt) joined by
+#                                  site tokens, a PC in each site LAN; shows LAN <-> LAN through the anchors
+#   demo/anchormesh-demo failover  stops anchor-1 while pc-linux pings pc-openwrt; shows the sites moving to anchor-2
+#   demo/anchormesh-demo restore   starts anchor-1 again; the sites come back to it (Babel: anchor-2 has cost 64)
+#   demo/anchormesh-demo status    the member list as anchor-2 and both sites see it
+#   demo/anchormesh-demo down      removes every demo container and network
+#   demo/anchormesh-demo test      up + failover + restore + down; exit 0 only if every check passed
+#
+# Every demo network is `--internal`: no route to the host's uplink or anywhere else, nothing outside the containers
+# is contacted. The product is mounted read-only from this repository; the sites install it with agent/install.sh.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(dirname "$HERE")
+P=${AMDEMO_PREFIX:-amdemo}
+WAN=10.251.0.0/24   LAN_L=192.168.81.0/24   LAN_W=192.168.82.0/24   CIDR=10.77.0.0/24
+IP_A1=10.251.0.11   IP_A2=10.251.0.12   IP_SL=10.251.0.21   IP_SW=10.251.0.22
+GW_L=192.168.81.254 GW_W=192.168.82.254 PC_L=192.168.81.10  PC_W=192.168.82.10
+IMG_L=anchormesh-babel:trixie
+IMG_W=anchormesh-babel:openwrt-25.12
+if [ "$(uname -m)" = aarch64 ]; then OWRT=openwrt/rootfs:aarch64_generic-25.12.5; else OWRT=openwrt/rootfs:x86_64-25.12.5; fi
+AMRO="python3 /opt/anchormesh/bin/anchormesh"
+NODES="anchor-1 anchor-2 site-linux site-openwrt pc-linux pc-openwrt"
+FAILS=0
+
+if docker info >/dev/null 2>&1; then D=(docker)
+elif sudo -n docker info >/dev/null 2>&1; then D=(sudo -n docker)
+else echo "no docker (neither docker nor sudo -n docker works)" >&2; exit 2; fi
+
+say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+ok()   { printf '  \033[32mOK\033[0m   %s\n' "$*"; }
+bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$*"; FAILS=$((FAILS + 1)); }
+dk()   { "${D[@]}" "$@"; }
+ex()   { local c=$1; shift; dk exec "$P-$c" sh -c "$*"; }
+ping1() { ex "$1" "ping -c 1 -W 1 $2" >/dev/null 2>&1; }
+pingw() {   # pingw <container> <address> <seconds>: true once a ping answers
+    local i
+    for i in $(seq 1 "$3"); do ping1 "$1" "$2" && return 0; sleep 1; done
+    return 1
+}
+check_ping() { if pingw "$1" "$2" "${3:-30}"; then ok "$4"; else bad "$4"; fi; }
+via() { ex "$1" "anchormesh status --json" 2>/dev/null | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("health",{}).get("via") or "-")
+except Exception: print("-")'; }
+wait_via() {   # wait_via <site> <anchor> <seconds>
+    local i
+    for i in $(seq 1 "$3"); do [ "$(via "$1")" = "$2" ] && return 0; sleep 1; done
+    return 1
+}
+
+addr() {   # addr <site> <anchor>: carrier address of the anchor as the site sees it
+    ex "$1" "anchormesh status --json" | python3 -c 'import json,sys; print(next(m["address"].split("/")[0] for m in json.load(sys.stdin)["members"] if m["name"]==sys.argv[1]))' "$2" 2>/dev/null
+}
+wait_filter() {   # wait_filter <site> <seconds>: the site filter applied and confirmed
+    local i
+    for i in $(seq 1 "$2"); do
+        ex "$1" "anchormesh site show" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["applied"] and d["filter"] and not d["armed"] else 1)' 2>/dev/null && return 0
+        sleep 1
+    done
+    return 1
+}
+
+images() {
+    dk image inspect "$IMG_L" >/dev/null 2>&1 || printf 'FROM debian:trixie\nRUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 wireguard-tools iproute2 iputils-ping nftables babeld && rm -rf /var/lib/apt/lists/*\n' \
+        | dk build -q -t "$IMG_L" - >/dev/null || return 1
+    dk image inspect "$IMG_W" >/dev/null 2>&1 || printf 'FROM %s\nRUN mkdir -p /var/lock /var/run && apk update && apk add python3-light python3-urllib python3-email python3-logging python3-codecs wireguard-tools ip-full babeld\n' "$OWRT" \
+        | dk build -q -t "$IMG_W" - >/dev/null || return 1
+}
+
+node() {   # node <name> <image> <network> <ip> [<network> <ip>]
+    local n=$1 img=$2
+    dk run -d --name "$P-$n" --hostname "$n" --network "$P-$3" --ip "$4" --cap-add NET_ADMIN \
+        --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.disable_ipv6=0 -e PYTHONDONTWRITEBYTECODE=1 -e ANCHOR_SITE= -e LANG=C.UTF-8 \
+        -v "$ROOT:/opt/anchormesh:ro" --label amdemo=1 "$img" sleep infinity >/dev/null || return 1
+    if [ $# -ge 6 ]; then dk network connect --ip "$6" "$P-$5" "$P-$n" || return 1; fi
+}
+
+serve() { dk exec -d "$P-$1" sh -c "$AMRO serve --sync-s 3 >>/var/log/anchormesh.log 2>&1"; }
+agent() { dk exec -d "$P-$1" sh -c "anchormesh agent --interval 2 >>/var/log/anchormesh-agent.log 2>&1"; }
+
+cmd_down() {
+    say "down: removing demo containers and networks"
+    local n
+    for n in $NODES; do dk rm -f "$P-$n" >/dev/null 2>&1; done
+    for n in wan lan-linux lan-openwrt; do dk network rm "$P-$n" >/dev/null 2>&1; done
+    ok "nothing of the demo is left ($(dk ps -a --filter label=amdemo=1 -q | wc -l) containers)"
+}
+
+cmd_up() {
+    if dk ps -a --format '{{.Names}}' | grep -q "^$P-"; then echo "the demo is already up; run: $0 down" >&2; return 2; fi
+    say "images (built once: Debian trixie and OpenWrt 25.12 rootfs with python3 and wireguard-tools)"
+    images && ok "images $IMG_L, $IMG_W" || { bad "image build"; return 1; }
+
+    say "networks: an internet stand-in and two site LANs, all --internal (no way out of the demo)"
+    dk network create --internal --subnet "$WAN" "$P-wan" >/dev/null &&
+    dk network create --internal --subnet "$LAN_L" "$P-lan-linux" >/dev/null &&
+    dk network create --internal --subnet "$LAN_W" "$P-lan-openwrt" >/dev/null && ok "$WAN, $LAN_L, $LAN_W" \
+        || { bad "networks"; return 1; }
+
+    say "nodes from clean systems"
+    node anchor-1 "$IMG_L" wan "$IP_A1" && node anchor-2 "$IMG_L" wan "$IP_A2" &&
+    node site-linux "$IMG_L" lan-linux "$GW_L" wan "$IP_SL" &&
+    node site-openwrt "$IMG_W" lan-openwrt "$GW_W" wan "$IP_SW" &&
+    node pc-linux "$IMG_L" lan-linux "$PC_L" && node pc-openwrt "$IMG_L" lan-openwrt "$PC_W" \
+        || { bad "containers"; return 1; }
+    ex pc-linux "ip route replace default via $GW_L" && ex pc-openwrt "ip route replace default via $GW_W"
+    ok "anchor-1 $IP_A1, anchor-2 $IP_A2 (Debian); site-linux (Debian) LAN $LAN_L; site-openwrt ($(ex site-openwrt ". /etc/openwrt_release; echo \$DISTRIB_DESCRIPTION")) LAN $LAN_W"
+    if ping1 pc-linux "$PC_W"; then bad "the LANs must not see each other before the mesh"; else ok "before the mesh pc-linux does not reach pc-openwrt"; fi
+
+    say "anchor-1: init the cluster"
+    ex anchor-1 "$AMRO init --name anchor-1 --endpoint $IP_A1:51820 --cidr $CIDR" && serve anchor-1 && ok "cluster created, anchor-1 serves" \
+        || { bad "init"; return 1; }
+    sleep 1
+
+    say "anchor-2: joins by an anchor token (its WireGuard key is born on it, the cluster key comes over the carrier)"
+    local t
+    t=$(ex anchor-1 "$AMRO token anchor --name anchor-2 --ttl 10m")
+    ex anchor-2 "$AMRO join '$t' --name anchor-2 --endpoint $IP_A2:51820 --cost 64" && serve anchor-2 && ok "anchor-2 joined and serves" \
+        || { bad "anchor-2 join"; return 1; }
+
+    say "sites: install the agent, join by site tokens with their LAN prefix, start the agent"
+    # the router's own setup: its LAN device in the fw4 zone lan (on a real router br-lan already is)
+    ex site-openwrt "uci add_list firewall.@zone[0].device=eth0 && uci commit firewall" || { bad "site-openwrt lan zone"; return 1; }
+    local s pre tok iss
+    for s in linux openwrt; do
+        if [ $s = linux ]; then pre=$LAN_L iss=anchor-1; else pre=$LAN_W iss=anchor-2; fi
+        ex site-$s "sh /opt/anchormesh/agent/install.sh" >/dev/null || { bad "install on site-$s"; return 1; }
+        tok=$(ex $iss "$AMRO token site --name site-$s --ttl 10m --prefix $pre")
+        ex site-$s "anchormesh join '$tok' --name site-$s --prefix $pre" && agent site-$s \
+            && ok "site-$s joined with a token from $iss, LAN $pre" || { bad "site-$s join"; return 1; }
+    done
+
+    say "LAN <-> LAN through the anchors"
+    for s in linux openwrt; do
+        if wait_via site-$s anchor-1 40; then ok "site-$s routes the other site via anchor-1"; else bad "site-$s via anchor-1 (got $(via site-$s))"; fi
+    done
+    say "policy between sites: closed by default (the agent's filter, armed with a rollback timer and confirmed by itself)"
+    for s in linux openwrt; do
+        if pingw site-$s "$(addr site-$s anchor-1)" 30 && wait_filter site-$s 40; then ok "site-$s: filter applied and confirmed"; else bad "site-$s filter"; fi
+    done
+    if ping1 pc-linux "$PC_W"; then bad "closed: pc-linux must not reach pc-openwrt"; else ok "closed: pc-linux does not reach pc-openwrt"; fi
+    say "explicit policy by tags: site-linux tagged office, site-openwrt nas; rules office -> nas and back (anchormesh policy on any anchor; the other anchor and the sites take it by sync)"
+    ex anchor-1 "$AMRO member site-linux --tag office && $AMRO member site-openwrt --tag nas" | sed 's/^/  | /'
+    ex anchor-1 "$AMRO policy allow tag:office tag:nas && $AMRO policy allow tag:nas tag:office" | sed 's/^/  | /'
+    ex anchor-2 "sleep 6; $AMRO policy" | sed 's/^/  | /'
+    check_ping pc-linux "$PC_W" 40 "pc-linux $PC_L -> pc-openwrt $PC_W"
+    check_ping pc-openwrt "$PC_L" 20 "pc-openwrt $PC_W -> pc-linux $PC_L"
+    echo; ex pc-linux "ping -c 3 -i 0.3 $PC_W" | sed 's/^/  | /'
+    cmd_status
+    return 0
+}
+
+cmd_status() {
+    say "status: anchor-2 sees every member and their health; each site sees the anchors and the anchor Babel carries it through"
+    ex anchor-2 "$AMRO status" | sed 's/^/  | /'
+    local s
+    for s in linux openwrt; do echo "  site-$s:"; ex site-$s "anchormesh status" | sed 's/^/  | /'; done
+}
+
+cmd_failover() {
+    say "failover: pc-linux pings pc-openwrt every 0.2 s; anchor-1 is stopped"
+    ex pc-linux "rm -f /tmp/fo.log; (ping -D -i 0.2 -W 1 $PC_W >/tmp/fo.log 2>&1 &)"
+    sleep 2
+    local t0 t1
+    t0=$(date +%s)
+    dk stop -t 1 "$P-anchor-1" >/dev/null && ok "anchor-1 stopped (its container is down: no WireGuard, no service)"
+    for s in linux openwrt; do
+        if wait_via site-$s anchor-2 60; then ok "site-$s moved to anchor-2 ($(( $(date +%s) - t0 )) s after the stop)"; else bad "site-$s did not move to anchor-2"; fi
+    done
+    local hs
+    hs=$(ex site-linux "anchormesh status --json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["health"]["state"])' 2>/dev/null)
+    if [ "$hs" = degraded ]; then ok "site-linux health: degraded (anchor-2 reached, anchor-1 not)"; else bad "site-linux health $hs, want degraded"; fi
+    check_ping pc-linux "$PC_W" 30 "pc-linux -> pc-openwrt through anchor-2"
+    check_ping pc-openwrt "$PC_L" 10 "pc-openwrt -> pc-linux through anchor-2"
+    sleep 2
+    ex pc-linux 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = ping ] && kill ${p#/proc/}; done'
+    ex pc-linux "cat /tmp/fo.log" | python3 -c '
+import re, sys
+ts = [float(m.group(1)) for m in re.finditer(r"^\[(\d+\.\d+)\].*bytes from", sys.stdin.read(), re.M)]
+gap = max((b - a for a, b in zip(ts, ts[1:])), default=0)
+print(f"continuous ping: {len(ts)} replies, the longest gap {gap:.1f} s (the switch to anchor-2)")
+' | sed "s/^/  /"
+    t1=$(date +%s)
+    echo "  (the whole failover step took $((t1 - t0)) s)"
+    sleep 3; ex site-openwrt "anchormesh status" | sed "s/^/  | /"
+}
+
+cmd_restore() {
+    say "restore: anchor-1 starts again; the sites return to it (Babel prefers it: anchor-2 has cost 64)"
+    dk start "$P-anchor-1" >/dev/null && serve anchor-1 && ok "anchor-1 started, its state survived (/etc/anchormesh)"
+    for s in linux openwrt; do
+        if wait_via site-$s anchor-1 60; then ok "site-$s back via anchor-1"; else bad "site-$s did not return to anchor-1"; fi
+    done
+    check_ping pc-linux "$PC_W" 30 "pc-linux -> pc-openwrt through anchor-1"
+}
+
+case "${1:-}" in
+    up) cmd_up; r=$? ;;
+    down) cmd_down; r=0 ;;
+    status) cmd_status; r=0 ;;
+    failover) cmd_failover; r=0 ;;
+    restore) cmd_restore; r=0 ;;
+    test)
+        cmd_down >/dev/null
+        cmd_up && cmd_failover && cmd_restore
+        cmd_down
+        say "result: $([ $FAILS = 0 ] && echo PASS || echo "FAIL ($FAILS)")"
+        r=$FAILS ;;
+    *) sed -n '2,14p' "$0"; exit 2 ;;
+esac
+[ "$r" = 0 ] && [ "$FAILS" = 0 ]

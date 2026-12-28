@@ -1,0 +1,17 @@
+# anchor-core: Babel on the mesh carrier (@WG_IF@ and the links carrier.links). Config — /etc/anchor-core/babeld.conf (rendered by provision-anchor).
+# The packaged babeld (sysv /etc/init.d/babeld) is disabled by apply.sh — only this unit runs.
+[Unit]
+Description=anchor-core: babeld on the mesh carrier
+After=wg-quick@@WG_IF@.service
+BindsTo=wg-quick@@WG_IF@.service
+@LINK_DEPS@
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/anchor-core/babel
+ExecStart=/usr/sbin/babeld -I "" -S /var/lib/anchor-core/babel/state -c /etc/anchor-core/babeld.conf
+Restart=always
+RestartSec=5
+Slice=anchor-monitor.slice
+
+[Install]
+WantedBy=multi-user.target

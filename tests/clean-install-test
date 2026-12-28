@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""clean-install-test — "a clean install of the core alone on an empty system gives a working anchor" (anchor-core).
+
+    tests/clean-install-test --node F [--secrets D] [--artifacts D] [--wb FILE] [--no-reboot]
+
+Run from the admin machine against an anchor that was just reinstalled by the provider (rebuild with the same image)
+or a clean VM: the node must have only the admin key login and nothing of the core.
+
+  1. core-row   only the core fields (CORE_KEYS) are taken from row F; plugin namespaces, `plugins` and `_*` are
+                dropped, the row goes into a temporary directory outside the configuration repository. No plugins,
+                no site settings (ANCHOR_SITE= — the core alone, English texts).
+  2. empty      the node is empty: no /etc/anchor-core, /usr/local/lib/anchor-core, revtun receiver user, core
+                nft table, /dev/watchdog0 not armed. Not empty — exit 2, the test is not for this node.
+  3. check      provision-anchor check of the core row.
+  4. apply      provision-anchor apply: the bundle is installed, the safeguard is disarmed by a new login.
+                The exit code of apply (its verify) does not decide: the watchdog is confirmed after the reboot (7).
+  5. no-plugin  no plugin directories on the node, /etc/anchor-core/node.json has core fields only.
+  6. reboot     planned reboot (that is how the watchdog is applied), wait until the node went away and came back.
+  7. watchdog   after the reboot: /dev/watchdog0 active, RuntimeWatchdogUSec != 0, panic 10, panic_on_oops 1.
+  8. verify     provision-anchor verify — the eye, all planes, exit 0.
+  9. probe      provision-anchor probe — live requests to the planes from the admin machine, exit 0.
+
+Exit 0 — an anchor of the core alone came up and survived a reboot; 1 — failure; 2 — node not empty / no row.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+import anchor_core as ac  # noqa: E402
+from anchor_i18n import T  # noqa: E402
+
+PA = os.path.join(ROOT, "bin", "provision-anchor")
+SSHO = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"]
+rows = []
+
+
+def row(step, ok, msg):
+    rows.append((step, ok))
+    print(f"{'ok  ' if ok else 'FAIL'} {step:9} {msg}", flush=True)
+    return ok
+
+
+def ssh(node, cmd, timeout=120):
+    try:
+        return subprocess.run(["ssh", "-n", *SSHO, node["ssh"], cmd], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 255, "", "timeout")
+
+
+def pa(cmd, core, a, timeout):
+    argv = [PA, cmd, "--node", core, "--secrets", a.secrets, "--artifacts", a.artifacts, "--wb", a.wb]
+    print(f"--- provision-anchor {cmd} (core row, no plugins, no site settings)", flush=True)
+    p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd="/", env=dict(os.environ, ANCHOR_SITE=""))
+    out = p.stdout + p.stderr
+    for line in out.splitlines():
+        print(f"    | {line}", flush=True)
+    return p.returncode, out
+
+
+def uptime(node):
+    p = ssh(node, "cut -d. -f1 /proc/uptime", timeout=30)
+    return int(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip().isdigit() else None
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="clean-install-test", description=__doc__.split("\n")[0])
+    ap.add_argument("--node", required=True)
+    ap.add_argument("--secrets")
+    ap.add_argument("--artifacts", default="~/.cache/anchor-core/artifacts")
+    ap.add_argument("--wb", default=os.environ.get("ANCHOR_WB", "/usr/local/lib/witness-board/witness-board"),
+                    help="witness-board code (pulse board) for the bundle")
+    ap.add_argument("--no-reboot", action="store_true", help="skip the reboot step (the watchdog is not checked then)")
+    a = ap.parse_args(argv)
+    ac.setup_locale({}, [])   # English, as provision-anchor without site settings
+    full = ac.load_node(a.node)
+    a.secrets = os.path.expanduser(a.secrets or f"~/secrets/anchors/{full['name']}")
+    a.artifacts = os.path.expanduser(a.artifacts)
+    t0 = time.time()
+
+    # 1. core-only row, outside the configuration repository
+    core = {k: v for k, v in full.items() if k in ac.CORE_KEYS and k != "plugins"}
+    dropped = sorted(k for k in full if k not in core)
+    td = tempfile.mkdtemp(prefix="anchor-clean-")
+    cpath = os.path.join(td, f"{full['name']}.core.json")
+    with open(cpath, "w", encoding="utf-8") as f:
+        json.dump(core, f, ensure_ascii=False, indent=1)
+    row("core-row", not set(core) - ac.CORE_KEYS, f"{cpath}: core fields {len(core)}, dropped {', '.join(dropped) or 'none'}")
+    node = core
+
+    # 2. the node is empty
+    p = ssh(node, "for d in /etc/anchor-core /usr/local/lib/anchor-core /etc/witness-board; do "
+                  "[ -e $d ] && echo has:$d; done; id " + node["revtun"].get("user", "revtun") + " >/dev/null 2>&1 && echo has:user; "
+                  "command -v nft >/dev/null && nft list table inet anchor_core >/dev/null 2>&1 && echo has:nft; "
+                  "echo rt=$(systemctl show -p RuntimeWatchdogUSec --value) panic=$(cat /proc/sys/kernel/panic) "
+                  "oops=$(cat /proc/sys/kernel/panic_on_oops) os=$(. /etc/os-release; echo $ID-$VERSION_ID) up=$(cut -d. -f1 /proc/uptime)")
+    if p.returncode != 0:
+        row("empty", False, f"no ssh answer from the node ({p.stderr.strip()[:80]})")
+        return 1
+    has = [x[4:] for x in p.stdout.split() if x.startswith("has:")]
+    state = p.stdout.strip().splitlines()[-1]
+    if not row("empty", not has, f"{state}" + (f"; already there: {', '.join(has)}" if has else "")):
+        print("the node is not empty - the clean install test is not for it (reinstall the image)")
+        return 2
+
+    # 3-4. check and apply of the core alone
+    rc, _ = pa("check", cpath, a, 60)
+    row("check", rc == 0, f"provision-anchor check: exit {rc}")
+    rc, out = pa("apply", cpath, a, 1500)
+    applied = "APPLY OK " + node["name"] in out and T("cli.apply.confirmed") in out
+    row("apply", applied, f"APPLY OK and the safeguard disarmed by a new login: {'yes' if applied else 'no'} (exit of apply+verify {rc})")
+    if not applied:
+        return 1
+
+    # 5. no plugins
+    p = ssh(node, "ls -A /usr/local/lib/anchor-core/plugins 2>/dev/null | wc -l; jq -c 'keys' /etc/anchor-core/node.json")
+    lines = p.stdout.split()
+    keys = json.loads(lines[1]) if len(lines) > 1 else ["?"]
+    row("no-plugin", lines[:1] == ["0"] and not set(keys) - ac.CORE_KEYS,
+        f"plugin directories {lines[0] if lines else '?'}; node.json on the node has core fields only: {not set(keys) - ac.CORE_KEYS}")
+
+    # 6-7. planned reboot and the watchdog
+    if not a.no_reboot:
+        before = uptime(node)
+        ssh(node, "systemd-run --on-active=2 --unit=anchor-clean-reboot systemctl reboot", timeout=30)
+        back, gone = None, False
+        for _ in range(60):  # ceiling ~10 min
+            time.sleep(10)
+            u = uptime(node)
+            if u is None:
+                gone = True
+            elif before is not None and u < before:
+                back = u
+                break
+        row("reboot", back is not None, f"uptime before {before} s, after {back} s (the node went away: {gone})")
+        if back is None:
+            return 1
+        time.sleep(20)
+        p = ssh(node, "d=/sys/class/watchdog/watchdog0; echo $(cat $d/identity 2>/dev/null | tr ' ' _) $(cat $d/state 2>/dev/null) "
+                      "$(systemctl show -p RuntimeWatchdogUSec --value) $(cat /proc/sys/kernel/panic) $(cat /proc/sys/kernel/panic_on_oops)")
+        w = p.stdout.split()
+        ok = len(w) == 5 and w[1] == "active" and w[2] not in ("0", "infinity") and w[3] == "10" and w[4] == "1"
+        row("watchdog", ok, f"{' '.join(w) or 'no answer'} (expected: <device> active <RuntimeWatchdog!=0> 10 1)")
+
+    # 8-9. the eye and the external probe
+    rc, _ = pa("verify", cpath, a, 300)
+    row("verify", rc == 0, f"the eye of the anchor (all core planes): exit {rc}")
+    rc, _ = pa("probe", cpath, a, 600)
+    row("probe", rc == 0, f"live requests to the planes from the admin machine: exit {rc}")
+
+    bad = [s for s, ok in rows if not ok]
+    print(f"TOTAL clean-install {node['name']}: {len(rows) - len(bad)}/{len(rows)} ok in {int(time.time() - t0)} s"
+          + (f"; failed: {', '.join(bad)}" if bad else ""))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

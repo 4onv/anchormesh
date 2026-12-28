@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# sni-split remove: drop the stream server before the core reloads nginx (the backend goes back to :443 by hand -
+# README, "SNI split rollback"). ANCHOR_ROOT — node root prefix (test stand), empty on a node.
+rm -f "${ANCHOR_ROOT:-}/etc/nginx/modules-enabled/99-anchor-core-stream.conf"

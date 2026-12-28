@@ -1,0 +1,4 @@
+#!/bin/sh
+# stand shim: /proc/sys is read-only in the container; net.* is set by docker run --sysctl. The real sysctl is tried,
+# an error does not fail apply.sh (kernel.panic/watchdog are not checked on the stand).
+/usr/sbin/sysctl "$@" 2>/dev/null || true

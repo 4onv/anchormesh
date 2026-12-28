@@ -1,0 +1,3 @@
+#!/bin/sh
+# stand shim: modules are loaded by the host (wireguard); softdog is not needed on the stand
+exit 0

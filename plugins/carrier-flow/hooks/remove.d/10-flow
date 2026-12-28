@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# carrier-flow remove: the unit and the tool of the probe server.
+set -uo pipefail
+. "${ANCHOR_MESSAGES:-/usr/local/lib/anchor-core/messages.sh}" 2>/dev/null || M() { echo "$1"; }
+systemctl disable --now anchor-flow.service >/dev/null 2>&1
+rm -f /etc/systemd/system/anchor-flow.service /usr/local/lib/anchor-core/anchor-flow
+systemctl daemon-reload
+M carrier_flow.remove.ok

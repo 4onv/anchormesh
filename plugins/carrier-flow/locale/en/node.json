@@ -1,0 +1,4 @@
+{
+ "carrier_flow.install.ok": "[apply] carrier-flow: probe server anchor-flow.service runs",
+ "carrier_flow.remove.ok": "[remove] carrier-flow: probe server removed"
+}

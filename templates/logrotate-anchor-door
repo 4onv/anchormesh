@@ -1,0 +1,16 @@
+# anchor-core: rotation of the door :443 log (nginx-anchor.conf) - rendered by provision-anchor, do not edit by hand.
+# 30 days, compressed; on a burst of scanners — earlier by size. USR1 to the master (reopen), not a restart.
+/var/log/nginx/anchor-door.access {
+	daily
+	maxsize 50M
+	rotate 30
+	missingok
+	notifempty
+	compress
+	delaycompress
+	create 0640 www-data adm
+	sharedscripts
+	postrotate
+		invoke-rc.d nginx rotate >/dev/null 2>&1
+	endscript
+}

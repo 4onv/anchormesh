@@ -1,0 +1,18 @@
+# Stand firmware: the LAN bridge with one port (a dummy lan0 made by stand-boot, the LAN cable of a router);
+# the WAN (eth0 of docker) is written by stand-boot at every boot.
+config interface 'loopback'
+	option device 'lo'
+	option proto 'static'
+	option ipaddr '127.0.0.1'
+	option netmask '255.0.0.0'
+
+config device
+	option name 'br-lan'
+	option type 'bridge'
+	list ports 'lan0'
+
+config interface 'lan'
+	option device 'br-lan'
+	option proto 'static'
+	option ipaddr '192.168.231.1'
+	option netmask '255.255.255.0'

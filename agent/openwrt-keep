@@ -1,0 +1,10 @@
+# anchormesh — kept over a sysupgrade (OpenWrt /lib/upgrade/keep.d): the state of the site, the product and its
+# service with the boot link; the dependencies come back from the feed (anchormesh-agent-run). A path that does not
+# exist is skipped by sysupgrade (wstunnel — only on sites carried over WSS).
+/etc/anchormesh/
+/etc/init.d/anchormesh-agent
+/etc/rc.d/S95anchormesh-agent
+/usr/lib/anchormesh/
+/usr/bin/anchormesh
+/usr/bin/anchor-flow
+/usr/bin/wstunnel

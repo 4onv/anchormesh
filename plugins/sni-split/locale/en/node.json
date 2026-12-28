@@ -1,0 +1,4 @@
+{
+ "sni_split.preflight.busy": "[preflight] door.sni_split: :443 is held by something other than nginx - move it to the backend {backend} first. Node not changed:",
+ "sni_split.preflight.ok": "[preflight] door.sni_split: :443 is free or held by nginx, backend {backend}"
+}

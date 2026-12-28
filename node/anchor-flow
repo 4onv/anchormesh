@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""anchor-flow: probe "data flows" through a wrapped carrier (CONTRACT §10, item 5).
+
+A path may complete the handshake, pass the first kilobytes and then freeze. A probe of "port open" or of a few
+packets is green on such a path; this one moves BYTES (at least 64 KiB) in each direction over TCP inside the
+carrier WireGuard and fails when the flow stops making progress for STALL seconds.
+
+  anchor-flow serve --listen ADDR:PORT [--max-bytes N] [--stall S]
+      on an anchor: bound to the carrier address (reachable only through the carrier, the core filter opens the port
+      on the carrier interfaces only). Per connection: reads the header "AMFLOW1 <n>\\n", receives n bytes, sends
+      back n bytes and the sha256 of the received ones.
+  anchor-flow check ADDR:PORT [--bytes N] [--stall S] [--timeout T] [--json]
+      on a site (or the eye of an anchor): exit 0 — both directions moved N bytes, the digest matches; exit 1 — the
+      flow stalled or broke (the message names the direction and the byte offset, e.g. "stalled at 16384 bytes").
+
+Only the Python standard library; no state on disk.
+"""
+import argparse
+import hashlib
+import json
+import os
+import socket
+import sys
+import threading
+import time
+
+MAGIC = b"AMFLOW1"
+MIN_BYTES = 65536
+CHUNK = 4096
+
+
+def hostport(s):
+    h, _, p = s.rpartition(":")
+    return h.strip("[]"), int(p)
+
+
+def pattern(n, seed):
+    """n bytes of a deterministic pseudo-random stream (not compressible — a wrapper must not shrink the probe)."""
+    out, ctr = bytearray(), 0
+    while len(out) < n:
+        out += hashlib.sha256(seed + ctr.to_bytes(8, "big")).digest()
+        ctr += 1
+    return bytes(out[:n])
+
+
+class Stall(Exception):
+    def __init__(self, direction, done, total):
+        super().__init__(f"{direction}: stalled at {done} of {total} bytes")
+        self.direction, self.done, self.total = direction, done, total
+
+
+def recv_exact(s, n, direction, stall, deadline):
+    buf = bytearray()
+    while len(buf) < n:
+        s.settimeout(max(0.05, min(stall, deadline - time.monotonic())))
+        try:
+            b = s.recv(min(CHUNK * 16, n - len(buf)))
+        except (socket.timeout, TimeoutError):
+            raise Stall(direction, len(buf), n)
+        if not b:
+            raise Stall(direction + " (closed)", len(buf), n)
+        buf += b
+        if time.monotonic() > deadline:
+            raise Stall(direction + " (timeout)", len(buf), n)
+    return bytes(buf)
+
+
+def send_all(s, data, direction, stall, deadline):
+    sent = 0
+    while sent < len(data):
+        s.settimeout(max(0.05, min(stall, deadline - time.monotonic())))
+        try:
+            k = s.send(data[sent:sent + CHUNK])
+        except (socket.timeout, TimeoutError):
+            raise Stall(direction, sent, len(data))
+        if k <= 0:
+            raise Stall(direction + " (closed)", sent, len(data))
+        sent += k
+        if time.monotonic() > deadline:
+            raise Stall(direction + " (timeout)", sent, len(data))
+
+
+def serve_one(conn, max_bytes, stall):
+    deadline = time.monotonic() + 60
+    try:
+        conn.settimeout(stall)
+        head = b""
+        while not head.endswith(b"\n"):
+            b = conn.recv(1)
+            if not b or len(head) > 32:
+                return
+            head += b
+        magic, _, n = head.strip().partition(b" ")
+        if magic != MAGIC or not n.isdigit() or not 0 < int(n) <= max_bytes:
+            conn.sendall(b"ERR\n")
+            return
+        n = int(n)
+        up = recv_exact(conn, n, "up", stall, deadline)
+        send_all(conn, pattern(n, b"down") + hashlib.sha256(up).digest(), "down", stall, deadline)
+        conn.shutdown(socket.SHUT_WR)
+    except (OSError, Stall):
+        pass
+    finally:
+        conn.close()
+
+
+def cmd_serve(a):
+    h, p = hostport(a.listen)
+    fam = socket.AF_INET6 if ":" in h else socket.AF_INET
+    ls = socket.socket(fam, socket.SOCK_STREAM)
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if a.freebind:   # the carrier address may appear after the unit starts (wg-quick restart)
+        ls.setsockopt(socket.SOL_IP, 15, 1)   # IP_FREEBIND
+    ls.bind((h, p))
+    ls.listen(16)
+    slots = threading.BoundedSemaphore(a.max_conn)
+    while True:
+        conn, _ = ls.accept()
+        if not slots.acquire(blocking=False):
+            conn.close()
+            continue
+
+        def run(c=conn):
+            try:
+                serve_one(c, a.max_bytes, a.stall)
+            finally:
+                slots.release()
+        threading.Thread(target=run, daemon=True).start()
+
+
+def check(target, n, stall, timeout):
+    """(ok, message, details). Never raises."""
+    h, p = hostport(target)
+    t0 = time.monotonic()
+    deadline = t0 + timeout
+    d = {"target": target, "bytes": n, "up": 0, "down": 0}
+    try:
+        s = socket.create_connection((h, p), timeout=min(stall, timeout))
+    except OSError as e:
+        return False, f"connect {target}: {e}", d
+    try:
+        up = pattern(n, b"up")
+        s.settimeout(stall)
+        s.sendall(MAGIC + b" " + str(n).encode() + b"\n")
+        send_all(s, up, "up", stall, deadline)
+        d["up"] = n
+        down = recv_exact(s, n + 32, "down", stall, deadline)
+        d["down"] = n
+        if down[:n] != pattern(n, b"down"):
+            return False, "down: data corrupted", d
+        if down[n:] != hashlib.sha256(up).digest():
+            return False, "up: data corrupted (digest)", d
+        dt = time.monotonic() - t0
+        return True, f"{n} bytes each way in {dt:.2f} s", dict(d, seconds=round(dt, 3))
+    except Stall as e:
+        # for down, the 32-byte digest is the tail: report bytes of the payload only
+        done = min(e.done, n) if e.direction.startswith("down") else e.done
+        d[e.direction.split()[0]] = done
+        return False, f"{e.direction}: stalled at {done} of {n} bytes", d
+    except OSError as e:
+        return False, f"{target}: {e}", d
+    finally:
+        s.close()
+
+
+def cmd_check(a):
+    if a.bytes < MIN_BYTES:
+        print(f"--bytes: at least {MIN_BYTES}", file=sys.stderr)
+        return 2
+    ok, msg, d = check(a.target, a.bytes, a.stall, a.timeout)
+    print(json.dumps(dict(d, ok=ok, msg=msg)) if a.json else msg)
+    return 0 if ok else 1
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="anchor-flow", description="probe 'data flows' through a carrier")
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("serve")
+    s.add_argument("--listen", required=True)
+    s.add_argument("--max-bytes", type=int, default=4 << 20)
+    s.add_argument("--max-conn", type=int, default=8)
+    s.add_argument("--stall", type=float, default=5)
+    s.add_argument("--freebind", action="store_true")
+    c = sp.add_parser("check")
+    c.add_argument("target")
+    c.add_argument("--bytes", type=int, default=MIN_BYTES)
+    c.add_argument("--stall", type=float, default=5)
+    c.add_argument("--timeout", type=float, default=25)
+    c.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    return cmd_serve(a) if a.cmd == "serve" else cmd_check(a)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        os._exit(1)

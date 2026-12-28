@@ -1,0 +1,30 @@
+# anchor-core: табло Gatus опоры — итоги глаза (external endpoints) и проба доски пульса.
+# Слушает только @GATUS_LISTEN@; секреты (токен push, токен чтения доски) — gatus.env.
+[Unit]
+Description=anchor-core: Gatus board of the anchor
+After=network-online.target@BOARD_AFTER@
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/anchor-core/gatus
+Environment=GATUS_CONFIG_PATH=/etc/anchor-core/gatus/gatus.yaml GATUS_LOG_LEVEL=WARN GOMEMLIMIT=40MiB GOMAXPROCS=1
+EnvironmentFile=/etc/anchor-core/gatus/gatus.env
+Slice=anchor-monitor.slice
+DynamicUser=yes
+StateDirectory=@GATUS_UNIT@
+StateDirectoryMode=0700
+MemoryMax=64M
+MemorySwapMax=0
+Nice=10
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+# @HEADER@
+# Role @ROLE@: @ANCHOR@ :@PORT@ -> @UPSTREAM@ (@TO@). End-to-end session, the relay only forwards TCP.
+# Removed by provision-anchor remove (and by the relays field of the node row).
+[Unit]
+Description=@NAME@: @ANCHOR@ :@PORT@ -> @TO@ @UPSTREAM@
+
+[Socket]
+ListenStream=0.0.0.0:@PORT@
+NoDelay=yes
+KeepAlive=yes
+
+[Install]
+WantedBy=sockets.target

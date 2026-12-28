@@ -1,0 +1,19 @@
+# anchor-core: isolated network namespace %i for a plugin. veth only to the uplink
+# (default route via the host, no other routes), foreign addresses are cut by forward of inet anchor_core.
+# Parameters — /etc/anchor-core/netns/%i.env. Plugin services: NetworkNamespacePath=/run/netns/%i,
+# Requires/After=anchor-netns@%i.service.
+[Unit]
+Description=anchor-core: isolated network namespace %i
+After=anchor-core-firewall.service network-pre.target
+Before=network-online.target
+Wants=anchor-core-firewall.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/anchor-core/netns/%i.env
+ExecStart=/usr/local/lib/anchor-core/anchor-netns up %i
+ExecStop=/usr/local/lib/anchor-core/anchor-netns down %i
+
+[Install]
+WantedBy=multi-user.target

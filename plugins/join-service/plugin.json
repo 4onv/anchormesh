@@ -1,0 +1,11 @@
+{
+ "name": "join-service",
+ "namespace": "join",
+ "about": "The join service of an anchor inside the core bundle (CONTRACT §7.7): the public join endpoint only behind the door :443 (nginx location, rate and connection limits, body limit), `anchormesh serve` as a unit of an unprivileged user with separate listeners (public part on loopback, member part on the carrier address), the member port opened in the core filter on the carrier interface only. Written into the row by `anchormesh up`.",
+ "render": "render.py",
+ "phases": [
+  "install",
+  "remove",
+  "verify"
+ ]
+}

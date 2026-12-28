@@ -1,0 +1,13 @@
+# anchor-core: eye of the anchor — one pass of the checks of all planes (and plugin fragments from eye.d),
+# results -> /var/lib/anchor-core/eye/, Gatus (external) and a beat net:anchor-eye@@NODE@ to its own board.
+[Unit]
+Description=anchor-core: eye of the anchor (one pass)
+After=network-online.target @GATUS_UNIT@.service@BOARD_AFTER@
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/anchor-core/anchor-eye run
+Slice=anchor-monitor.slice
+MemoryMax=48M
+Nice=10
+TimeoutStartSec=50

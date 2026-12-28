@@ -1,0 +1,13 @@
+# @HEADER@
+# Роль @ROLE@: @ANCHOR@ :@PORT@ -> @UPSTREAM@ (@TO@). Сессия сквозная, ретранслятор только перекладывает TCP.
+# Снимается provision-anchor remove (и строкой relays в строке узла).
+[Unit]
+Description=@NAME@: @ANCHOR@ :@PORT@ -> @TO@ @UPSTREAM@
+
+[Socket]
+ListenStream=0.0.0.0:@PORT@
+NoDelay=yes
+KeepAlive=yes
+
+[Install]
+WantedBy=sockets.target

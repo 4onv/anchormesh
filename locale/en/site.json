@@ -1,0 +1,21 @@
+{
+ "site.armed": "site: change applied, rollback in {s} s unless confirmed ({mode})",
+ "site.auto": "auto-confirm once an anchor answers over the carrier",
+ "site.manual": "confirm: anchormesh site confirm, from a NEW session",
+ "site.confirmed": "site: change confirmed, rollback timer disarmed",
+ "site.confirm_hint": "site: confirm within {s} s from a NEW session: anchormesh site confirm --id {rid} (otherwise the site rolls back)",
+ "site.confirm_refused": "site: confirmation refused; check the change ID, deadline and applied settings with anchormesh site show",
+ "site.auto_wait": "site: no anchor answered yet; the agent confirms when one does, otherwise the change rolls back in {s} s",
+ "site.nothing_armed": "site: nothing is armed",
+ "site.rolled_back": "site: change rolled back ({why}) - previous settings, filter and forwarding restored",
+ "site.not_retried": "site: these settings were rolled back - the agent does not retry them; set them again with anchormesh site",
+ "site.filter_repaired": "site: the filter was missing - applied again",
+ "site.apply_failed": "site: apply failed: {err}",
+ "site.forward_failed": "site: cannot switch IPv4 forwarding on",
+ "site.wss_no_client": "site: wstunnel client {bin} not found - anchors stay on UDP",
+ "site.wss_started": "site: WSS carrier to {anchor} on 127.0.0.1:{port}",
+ "site.left": "site: left the cluster - the agent service, WSS clients and the filter zone of the agent removed",
+ "site.policy_applied": "site: the policy between sites changed - the filter lets in {allow} (besides its own allow)",
+ "site.udp_hint": "site: no anchor answered over UDP for {n} rounds - UDP may be closed in this network; anchors with a WSS door ({doors}) can carry it over HTTPS: anchormesh site --transport wss",
+ "site.wss_restarted": "site: {anchor} did not answer over WSS for {n} rounds - its wstunnel client is started anew (the name resolved again)"
+}

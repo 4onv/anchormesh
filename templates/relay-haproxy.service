@@ -1,0 +1,18 @@
+# @HEADER@
+# See @NAME@.socket. Engine haproxy: the listening socket comes from systemd (bind fd@3), to the upstream — with retry:
+# not established within timeout connect — a new attempt from a new source port (the path to the upstream may lose flows by port hash).
+[Unit]
+Description=@NAME@: TCP relay to @TO@ (haproxy, connect retry)
+Requires=@NAME@.socket
+After=@NAME@.socket
+
+[Service]
+ExecStart=/usr/sbin/haproxy -db -f /etc/haproxy/relays/@NAME@.cfg
+RuntimeDirectory=@NAME@
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+RestrictAddressFamilies=@AF@

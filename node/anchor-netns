@@ -1,0 +1,35 @@
+#!/bin/sh
+# anchor-netns up|down <ns> - isolated network namespace of a plugin (anchor-core).
+# Parameters from the environment (anchor-netns@<ns>.service, EnvironmentFile /etc/anchor-core/netns/<ns>.env):
+#   VETH_HOST VETH_NS HOST_ADDR NS_ADDR PREFIX DNS
+# Inside: lo, veth with address NS_ADDR/PREFIX, default route via HOST_ADDR - and nothing else.
+# IPv6 is disabled in the namespace. What the veth can reach outside is decided by forward of inet anchor_core.
+# (All output of this script is fixed English protocol-like text, so it does not use the message catalog.)
+set -eu
+cmd=${1:?up|down}; ns=${2:?ns}
+case $cmd in
+up)
+  [ -e "/run/netns/$ns" ] || ip netns add "$ns"
+  if ! ip link show "$VETH_HOST" >/dev/null 2>&1; then
+    ip link add "$VETH_HOST" type veth peer name "$VETH_NS" netns "$ns"
+  fi
+  ip addr replace "$HOST_ADDR/$PREFIX" dev "$VETH_HOST"
+  ip link set "$VETH_HOST" up
+  ip netns exec "$ns" sysctl -q -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
+  ip -n "$ns" link set lo up
+  ip -n "$ns" addr replace "$NS_ADDR/$PREFIX" dev "$VETH_NS"
+  ip -n "$ns" link set "$VETH_NS" up
+  ip -n "$ns" route replace default via "$HOST_ADDR" dev "$VETH_NS"
+  mkdir -p "/etc/netns/$ns"
+  : > "/etc/netns/$ns/resolv.conf.tmp"
+  for d in $DNS; do echo "nameserver $d" >> "/etc/netns/$ns/resolv.conf.tmp"; done
+  mv "/etc/netns/$ns/resolv.conf.tmp" "/etc/netns/$ns/resolv.conf"
+  echo "netns $ns up: $(ip -n "$ns" -4 route show | tr '\n' ';')"
+  ;;
+down)
+  ip link del "$VETH_HOST" 2>/dev/null || true
+  [ -e "/run/netns/$ns" ] && ip netns del "$ns" || true
+  echo "netns $ns down"
+  ;;
+*) echo "usage: $0 up|down <ns>" >&2; exit 2 ;;
+esac

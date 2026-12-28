@@ -1,0 +1,18 @@
+# @HEADER@
+# См. @NAME@.socket. Движок haproxy: слушающий сокет — от systemd (bind fd@3), к апстриму — с повтором:
+# не установилось за timeout connect — новая попытка с нового исходящего порта (путь к апстриму может терять потоки по хешу порта).
+[Unit]
+Description=@NAME@: TCP-ретранслятор к @TO@ (haproxy, повтор подключения)
+Requires=@NAME@.socket
+After=@NAME@.socket
+
+[Service]
+ExecStart=/usr/sbin/haproxy -db -f /etc/haproxy/relays/@NAME@.cfg
+RuntimeDirectory=@NAME@
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+RestrictAddressFamilies=@AF@

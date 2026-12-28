@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# join-bundle-test — "one data plane": an anchor that joined by token installs the core bundle on itself and passes the
+# same verify as a rolled-out anchor; the join endpoint lives only behind the door :443 (CONTRACT §7.7).
+#
+#   tests/join-bundle-test                 build the stand image, run, check, remove the containers (exit 0 - all PASS)
+#   KEEP=1 tests/join-bundle-test          keep the containers am-j1, am-j2, am-js for inspection
+#
+# Needs: docker (or sudo -n docker), wireguard on the host, binary artifacts of the host architecture in $ART
+# (wstunnel-<v>-<arch>, gatus-<v>-<arch>, versions of artifacts.json) and the pulse board code $WB.
+# Containers (stand image, systemd): a1 — `init`, a2 — `join` by an anchor token of a1, js — a site by a site token of
+# a2. Anchors: `anchormesh up` (own row, render and apply.sh locally), `confirm` from a NEW ssh session, `verify`;
+# from the admin side `provision-anchor verify` on the exported row — the verify of the rollout.
+# Known container limit (as for rolled-out anchors on the same stand): board/board is red (systemd in a container does
+# not mount LoadCredential); every other check must be green.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd); CORE=$(dirname "$HERE")
+ARCH=$(dpkg --print-architecture 2>/dev/null || echo amd64)
+ART=${ART:-$HOME/.cache/anchor-core/artifacts}
+WB=${WB:-/usr/local/lib/witness-board/witness-board}
+D="docker"; docker info >/dev/null 2>&1 || D="sudo -n docker"
+IMG=anchormesh-core-stand:noble
+W=$(mktemp -d /tmp/am-join.XXXX)
+cleanup() { [ -n "${KEEP:-}" ] || { $D rm -f am-j1 am-j2 am-js >/dev/null 2>&1; rm -rf "$W"; }; }
+trap cleanup EXIT
+PASS=0; FAIL=0
+ok() { if [ "$1" = 0 ]; then PASS=$((PASS+1)); echo "PASS $2"; else FAIL=$((FAIL+1)); echo "FAIL $2"; fi; }
+AM=/opt/anchormesh/bin/anchormesh
+PUB=93.184.216.34            # public_ipv4 of the rows (a placeholder: the stand does no probes from outside)
+
+# --- 1. image, containers, product on the nodes ------------------------------------------------------------------
+$D build -q -t $IMG "$HERE/stand" >/dev/null || { echo "image build failed"; exit 1; }
+ssh-keygen -q -t ed25519 -N '' -C join-bundle-test -f "$W/admin"
+$D rm -f am-j1 am-j2 am-js >/dev/null 2>&1
+for c in am-j1 am-j2 am-js; do
+  $D run -d --name $c --hostname ${c#am-} --cap-add SYS_ADMIN --cap-add NET_ADMIN --cap-add NET_RAW \
+    --security-opt seccomp=unconfined --security-opt apparmor=unconfined --cgroupns=private \
+    --tmpfs /run --tmpfs /run/lock --tmpfs /tmp \
+    --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv4.conf.all.src_valid_mark=1 \
+    -e STAND_PUBKEY="$(cat "$W/admin.pub")" $IMG >/dev/null || { echo "container $c did not start"; exit 1; }
+done
+ip_of() { $D inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
+IP1=$(ip_of am-j1); IP2=$(ip_of am-j2); IPS=$(ip_of am-js)
+X() { local c=$1; shift; $D exec -i "$c" bash -c "$*"; }
+cp -a "$CORE" "$W/core"; rm -rf "$W/core/.git" "$W/core"/{lib,plugins/*,node}/__pycache__
+python3 - "$W/core/artifacts.json" "$ART" "$ARCH" <<'PY'
+import hashlib, json, sys
+p, art, arch = sys.argv[1:]
+d = json.load(open(p))
+for n in ("wstunnel", "gatus"):
+    a = d["artifacts"][n]
+    if a["arch"] != arch:    # the stand host architecture: the copy on the nodes pins the local artifacts
+        a["arch"] = arch
+        a["sha256"] = hashlib.sha256(open(f"{art}/{n}-{a['version']}-{arch}", "rb").read()).hexdigest()
+json.dump(d, open(p, "w"), indent=1)
+PY
+for c in am-j1 am-j2 am-js; do
+  X $c "for _ in \$(seq 1 30); do systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded' && break; sleep 1; done
+        printf '%s a1.stand.test\n%s a2.stand.test\n' $IP1 $IP2 >> /etc/hosts
+        apt-get -qq update >/dev/null && apt-get -qq install -y --no-install-recommends wireguard-tools iputils-ping >/dev/null 2>&1
+        [ $c != am-js ] || apt-get -qq install -y --no-install-recommends babeld >/dev/null 2>&1"   # the site agent (babel)
+  $D cp "$W/core" $c:/opt/anchormesh >/dev/null
+  X $c "chown -R root:root /opt/anchormesh && chmod -R go-w,a+rX /opt/anchormesh && mkdir -p /var/cache/anchormesh/artifacts /usr/local/lib/witness-board"
+  for f in "$ART"/*-"$ARCH"; do $D cp "$f" $c:/var/cache/anchormesh/artifacts/ >/dev/null; done
+  $D cp "$WB" $c:/usr/local/lib/witness-board/witness-board >/dev/null
+  # the board renders its units from templates next to its code (<code dir>/../systemd)
+  X $c "mkdir -p /usr/local/lib/systemd"
+  for u in witness-board.socket witness-board.service; do $D cp "$(dirname "$WB")/../systemd/$u" $c:/usr/local/lib/systemd/$u >/dev/null; done
+done
+cat > "$W/ssh_config" <<EOF
+Host a1.stand.test
+  HostName $IP1
+Host a2.stand.test
+  HostName $IP2
+Host *
+  User root
+  StrictHostKeyChecking no
+  UserKnownHostsFile $W/known_hosts
+  IdentityFile $W/admin
+  IdentitiesOnly yes
+  BatchMode yes
+EOF
+mkdir -p "$W/bin"
+printf '#!/bin/sh\nexec /usr/bin/ssh -F %s "$@"\n' "$W/ssh_config" > "$W/bin/ssh"; chmod +x "$W/bin/ssh"
+export PATH="$W/bin:$PATH"
+for h in a1 a2; do for _ in $(seq 1 30); do ssh -o ConnectTimeout=3 $h.stand.test true 2>/dev/null && break; sleep 1; done; done
+X am-j1 "test ! -e /etc/anchor-core && ! command -v nft >/dev/null && ! command -v nginx >/dev/null"
+ok $? "empty: clean nodes - no core, no nft, no nginx"
+
+UPARGS="--public-ipv4 $PUB --watchdog softdog --artifacts /var/cache/anchormesh/artifacts --wb /usr/local/lib/witness-board/witness-board"
+up_anchor() {   # $1 container, $2 name; up, confirm from a NEW ssh session, verify
+  local c=$1 n=$2
+  X $c "$AM up --host $n.stand.test $UPARGS" > "$W/up-$n.log" 2>&1
+  local rc=$?
+  grep -q "APPLY OK $n" "$W/up-$n.log" && [ $rc = 0 ]; ok $? "$n: up - own row, render and apply.sh on the node (APPLY OK)"
+  [ $rc = 0 ] || tail -25 "$W/up-$n.log"
+  X $c "systemctl is-active -q anchor-access-rollback.timer"; ok $? "$n: access safeguard armed after up"
+  ssh $n.stand.test "$AM confirm" > "$W/confirm-$n.log" 2>&1
+  X $c "! systemctl is-active -q anchor-access-rollback.timer"; ok $? "$n: confirm from a new ssh session disarms it"
+  X $c "$AM verify" > "$W/verify-$n.log" 2>&1
+  local bad; bad=$(grep -E '^FAIL' "$W/verify-$n.log" | awk '{print $2}' | sed 's/:$//' | sort -u | grep -vx 'board/board')
+  [ -z "$bad" ] && grep -q 'join/serve' "$W/verify-$n.log"; ok $? "$n: anchormesh verify - eye of all planes + join-service green (except board/board, container)"
+  [ -z "$bad" ] || grep -E '^FAIL' "$W/verify-$n.log"
+  X $c "cat /etc/anchormesh/row.json" > "$W/$n.row.json"
+  ANCHOR_SITE= "$W/core/bin/provision-anchor" verify --node "$W/$n.row.json" --secrets "$W/no-secrets" > "$W/pa-verify-$n.log" 2>&1
+  diff <(grep -E '^(ok|FAIL)' "$W/verify-$n.log" | awk '{print $1, $2}' | sort) \
+       <(grep -E '^(ok|FAIL)' "$W/pa-verify-$n.log" | awk '{print $1, $2}' | sort) >/dev/null \
+    && [ "$(grep -cE '^(ok|FAIL)' "$W/pa-verify-$n.log")" -gt 10 ]
+  ok $? "$n: provision-anchor verify (the rollout verify, admin side over ssh) gives the same verdicts"
+}
+
+# --- 2. first anchor: init + up ---------------------------------------------------------------------------------
+X am-j1 "$AM init --name a1 --endpoint $IP1:51820 --cidr 10.77.0.0/24" > "$W/init.log" 2>&1; ok $? "a1: init"
+up_anchor am-j1 a1
+# the bundle of up == provision-anchor render of the same row and state on the node itself (secrets never leave it)
+X am-j1 "ANCHOR_SITE= $AM render /tmp/r1 >/dev/null && ANCHOR_SITE= /opt/anchormesh/bin/provision-anchor render --node /etc/anchormesh/row.json \
+  --secrets /etc/anchormesh --artifacts /var/cache/anchormesh/artifacts --wb /usr/local/lib/witness-board/witness-board /tmp/r2 >/dev/null \
+  && diff -r /tmp/r1 /tmp/r2 >/dev/null; rc=\$?; rm -rf /tmp/r1 /tmp/r2; exit \$rc"
+ok $? "a1: bundle of up is byte-identical to provision-anchor render of the same row"
+
+# --- 3. the join endpoint: only the door :443 ---------------------------------------------------------------------
+TOK=$(X am-j1 "$AM token anchor --name a2" 2>/dev/null | head -1)
+python3 - "$TOK" <<'PY'
+import base64, json, sys
+p = json.loads(base64.urlsafe_b64decode(sys.argv[1].split(".")[1] + "=="))
+sys.exit(0 if p["ep"] == ["https://a1.stand.test/anchormesh"] and len(p.get("fp", "")) == 64 else 1)
+PY
+ok $? "token: endpoint is the door https://a1.stand.test/anchormesh with the certificate pin, no :7946"
+X am-js "timeout 4 bash -c 'exec 3<>/dev/tcp/$IP1/7946' 2>/dev/null"; [ $? != 0 ]; ok $? "a1: :7946 is closed from outside"
+X am-js "timeout 4 bash -c 'exec 3<>/dev/tcp/$IP1/7947' 2>/dev/null"; [ $? != 0 ]; ok $? "a1: public listener :7947 is closed from outside"
+c=$(X am-js "curl -sk -m 8 -o /dev/null -w '%{http_code}' https://a1.stand.test/anchormesh/v1/join"); [ "$c" = 403 ]; ok $? "door: GET of the join path - 403 (POST only)"
+c=$(X am-js "curl -sk -m 8 -o /dev/null -w '%{http_code}' https://a1.stand.test/anchormesh/v1/members"); [ "$c" = 404 ]; ok $? "door: member endpoints are not published (404)"
+X am-j1 "systemctl show -p User --value anchormesh-serve.service; ps -o user= -p \$(systemctl show -p MainPID --value anchormesh-serve.service)" > "$W/user.txt"
+[ "$(sort -u "$W/user.txt" | tr -d ' \n')" = anchormesh ]; ok $? "serve: unit of the unprivileged user anchormesh (process too)"
+X am-j1 "ss -Hltn | awk '{print \$4}' | grep -E ':(7946|7947)\$' | sort | tr '\n' ' '" > "$W/listen.txt"
+[ "$(cat "$W/listen.txt")" = "10.77.0.1:7946 127.0.0.1:7947 " ]; ok $? "serve: listeners split - 127.0.0.1:7947 (public) and 10.77.0.1:7946 (carrier): $(cat "$W/listen.txt")"
+
+# --- 4. second anchor joins through the door, up -------------------------------------------------------------------
+X am-j2 "$AM join '$TOK' --name a2 --endpoint $IP2:51820" > "$W/join-a2.log" 2>&1; ok $? "a2: join by the anchor token through the door of a1 (cluster key over the carrier)"
+grep -q 'https://a1.stand.test/anchormesh' "$W/join-a2.log" || cat "$W/join-a2.log"
+up_anchor am-j2 a2
+X am-j1 "grep -c 'POST /anchormesh/v1/join' /var/log/nginx/anchor-door.access" > "$W/door-log.txt" 2>&1; [ "$(cat "$W/door-log.txt")" -ge 1 ]; ok $? "a1: the join went through the door (door access log)"
+X am-j1 "journalctl -u anchormesh-serve --no-pager | grep -q 'admitted\|принят'"; ok $? "a1: serve admitted a2 (unit journal)"
+
+# --- 5. a site joins through the door of a2; the agent reaches both anchors -----------------------------------------
+STOK=$(X am-j2 "$AM token site --name s1 --prefix 192.168.77.0/24" 2>/dev/null | head -1)
+X am-js "$AM join '$STOK' --name s1 --prefix 192.168.77.0/24" > "$W/join-s1.log" 2>&1; ok $? "s1: join by the site token through the door of a2"
+X am-js "for i in \$(seq 1 12); do $AM agent --once >/dev/null 2>&1 && exit 0; sleep 5; done; exit 1"; ok $? "s1: agent --once - every anchor reached over the carrier (member endpoints through the filter)"
+X am-j1 "$AM status" > "$W/status-a1.txt" 2>&1; grep -q '^s1 ' "$W/status-a1.txt"; ok $? "a1: knows s1 (member sync between anchors)"
+# rate limit of the door
+X am-js "for i in \$(seq 1 25); do curl -sk -m 5 -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/json' --data '{}' https://a1.stand.test/anchormesh/v1/join; done" > "$W/rate.txt"
+n429=$(grep -c '^429$' "$W/rate.txt"); n400=$(grep -c '^400$' "$W/rate.txt")
+[ "$n429" -ge 10 ] && [ "$n400" -ge 1 ]; ok $? "door: 25 POSTs in a row - $n400 reach the service (400), $n429 limited (429)"
+
+# --- 6. keys never leave the node ---------------------------------------------------------------------------------
+leak=0
+for src in am-j1:a1 am-j2:a2 am-js:s1; do
+  c=${src%%:*}; n=${src##*:}
+  k=$(X $c "cat /etc/anchormesh/wg.key")
+  [ ${#k} = 44 ] || { echo "  no wg key on $n"; leak=1; continue; }
+  for o in am-j1 am-j2 am-js; do
+    [ $o = $c ] && continue
+    X $o "grep -rqsF -- '$k' /etc /var /opt /root /tmp /run /home 2>/dev/null || journalctl --no-pager 2>/dev/null | grep -qF -- '$k'" && { echo "  wg key of $n found on $o"; leak=1; }
+  done
+  grep -rqsF -- "$k" "$W" && { echo "  wg key of $n found on the admin machine"; leak=1; }
+done
+[ $leak = 0 ]; ok $? "WireGuard keys: each only on its own node (not on the other nodes, not on the admin machine)"
+ck=$(X am-j1 "cat /etc/anchormesh/cluster.key"); [ ${#ck} -ge 40 ] || ck=NO-CLUSTER-KEY-ON-A1
+X am-j2 "grep -qF -- '$ck' /etc/anchormesh/cluster.key"; a2has=$?
+X am-js "grep -rqsF -- '$ck' /etc /var /opt /root /tmp /run 2>/dev/null"; shas=$?
+grep -rqsF -- "$ck" "$W"; wh=$?
+[ $a2has = 0 ] && [ $shas != 0 ] && [ $wh != 0 ]; ok $? "cluster key: on the anchors only (a2 got it over the carrier), not on the site, not on the admin machine"
+X am-j1 "ls -d /tmp/anchormesh-bundle-* 2>/dev/null | wc -l" > "$W/bundles.txt"; [ "$(cat "$W/bundles.txt")" = 0 ]; ok $? "the rendered bundle (with secrets) is deleted after up"
+X am-j1 "grep -q '\"private_key\": \"secret:wg.key\"' /etc/anchormesh/row.json && ! grep -q secret: /etc/anchor-core/node.json && find /etc/anchormesh -type f -perm /077 | wc -l" > "$W/perm.txt"
+[ "$(cat "$W/perm.txt")" = 0 ]; ok $? "state: secrets as secret: references in the row, files 0600"
+
+# --- 7. a1 again (new member in its row), reboot of a1 -------------------------------------------------------------
+X am-j1 "systemctl show -p MainPID --value anchormesh-serve.service" > "$W/serve.pid"
+X am-j1 "$AM up" > "$W/up2.log" 2>&1 && ssh a1.stand.test "$AM confirm" >/dev/null 2>&1; ok $? "a1: up again - the row has a2 as its carrier peer (routing babel)"
+X am-j1 "systemctl show -p MainPID --value anchormesh-serve.service" > "$W/serve.pid2"
+[ -s "$W/serve.pid" ] && [ "$(cat "$W/serve.pid")" = "$(cat "$W/serve.pid2")" ] && grep -q "join-service: nothing of the service changed" "$W/up2.log"
+ok $? "a1: up again with the unit unchanged did not restart serve (same pid; a restart takes babeld and the transit with it)"
+X am-j1 'f=/var/lib/anchor-core/join-service.code; [ -s "$f" ] && [ "$(wc -c < "$f")" = 65 ] && ! [ -w "$f" ] || [ "$(stat -c %U "$f")" = root ]'
+ok $? "a1: the fingerprint of the code serve runs is kept (root's file /var/lib/anchor-core/join-service.code)"
+X am-j1 "grep -c '^\[Peer\]' /etc/wireguard/am0.conf" > "$W/peers.txt"; [ "$(cat "$W/peers.txt")" = 1 ]; ok $? "a1: carrier config has 1 peer (a2); s1 is on its own site link"
+X am-j1 "ip -o link show type wireguard | grep -q 'am0l[0-9]' && pgrep -x babeld >/dev/null && nft list chain inet anchor_core input | grep -q 'am0l\*'"; ok $? "a1: the site link and babeld kept by serve, the link wildcard in the core filter (join-service)"
+$D restart am-j1 >/dev/null
+for _ in $(seq 1 40); do X am-j1 "systemctl is-active -q anchormesh-serve.service && wg show am0 >/dev/null 2>&1" && break; sleep 2; done
+X am-j1 "for i in \$(seq 1 30); do ip -o link show type wireguard | grep -q 'am0l[0-9]' && pgrep -x babeld >/dev/null && exit 0; sleep 1; done; exit 1"; ok $? "a1 after a restart: serve brings back the site link and babeld"
+X am-j1 "systemctl is-active -q anchormesh-serve.service && systemctl is-active -q wg-quick@am0.service"; ok $? "a1 after a restart: carrier under wg-quick@am0 and serve are back"
+X am-js "for i in 1 2 3 4 5 6; do $AM agent --once >/dev/null 2>&1 && exit 0; sleep 5; done; exit 1"; ok $? "s1: both anchors reached again after the restart of a1"
+
+echo "TOTAL join-bundle: PASS $PASS FAIL $FAIL (logs: $W)"
+[ "$FAIL" = 0 ]

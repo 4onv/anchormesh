@@ -1,0 +1,11 @@
+# Packages of the site agent on OpenWrt (the package Depends and what anchormesh-agent-run restores after a
+# sysupgrade). wireguard-tools brings kmod-wireguard; fw4 and nftables are part of the default firmware.
+python3-light
+python3-urllib
+python3-email
+python3-logging
+python3-codecs
+python3-openssl
+wireguard-tools
+ip-full
+babeld

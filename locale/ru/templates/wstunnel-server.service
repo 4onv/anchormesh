@@ -1,0 +1,23 @@
+# anchor-core: WSS-несущая межсети. nginx :443 (путь = секрет) -> wstunnel 127.0.0.1:@WSS_PORT@ -> WG несущей 127.0.0.1
+# (основной интерфейс и звенья carrier.links — каждый на своём порту; площадка выбирает порт в -L клиента).
+# Секрет пути — в /etc/anchor-core/wstunnel.env (0600), не в юните.
+[Unit]
+Description=anchor-core: wstunnel server (WSS carrier of the mesh)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/anchor-core/wstunnel.env
+ExecStart=/usr/bin/env WSTUNNEL_RESTRICT_HTTP_UPGRADE_PATH_PREFIX=${WSS_PATH} /usr/local/bin/wstunnel server ws://@WSS_LISTEN@ @RESTRICT@ --log-lvl WARN
+SyslogIdentifier=wstunnel
+Restart=always
+RestartSec=5
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

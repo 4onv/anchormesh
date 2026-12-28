@@ -1,0 +1,7 @@
+{
+ "door_vhost.err.obj": "door_vhost: an object {listen_params}",
+ "door_vhost.err.params": "door_vhost.listen_params {v!r}: nginx listen parameters with ssl, without default_server",
+ "door_vhost.err.sni_split": "door-vhost and sni-split both own the door listen - pick one",
+ "door_vhost.err.no_listen": "door-vhost: the door template has no default :443 listen (template changed?)",
+ "door_vhost.http.listen": "# door-vhost: the door is one of the host nginx vhosts on :443 (no default_server, listen like the host vhosts)"
+}

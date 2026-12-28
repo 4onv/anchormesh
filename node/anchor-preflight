@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# anchor-preflight - node check BEFORE any change by apply.sh (anchor-core). Reads the node only;
+# writes only $B/adopted.list. Usage: anchor-preflight <bundle dir>; ANCHOR_ROOT - node root (test stand).
+#
+# 1. Foreign files. A bundle file that is already on the node, differs from the render and is NOT owned by the core
+#    (absent from the previous /etc/anchor-core/manifest.tsv and from adopted.list) is foreign: another installer
+#    put it there. The core does not overwrite it blindly: the list of such files and code 3, the node is not
+#    touched. Byte-identical - the file is "adopted": the core does not change it and remove.sh does not delete it
+#    (a line in /etc/anchor-core/adopted.list).
+# 2. Foreign board (board.managed_by, env BOARD_OWNER). The core installs no units, tokens.json, TLS or board code;
+#    here it checks that the board is on the node (witness-board.socket) and accepts the eye tokens: sha256 of the
+#    writer and read tokens of the node row are in /etc/witness-board/tokens.json. Otherwise code 4 (the board
+#    installer issues the tokens).
+# 3. Plugin preflights (hooks/preflight.d): their code (sni-split: :443 is held by something other than nginx - 5).
+set -uo pipefail
+B=${1:?bundle dir}
+R=${ANCHOR_ROOT:-}
+. "$B/env.sh"
+# node messages (M <key> [<name> <value>]...); without the catalog M prints the key
+. "$B/messages.sh" 2>/dev/null || M() { printf '%s\n' "$1"; }
+OLD="$R/etc/anchor-core/manifest.tsv"
+OLDA="$R/etc/anchor-core/adopted.list"
+foreign=()
+: > "$B/adopted.list"
+while IFS=$'\t' read -r plane src dest mode; do
+  [ -n "$plane" ] && [ "${plane:0:1}" != "#" ] || continue
+  if [ -f "$OLDA" ] && grep -qxF -- "$dest" "$OLDA"; then echo "$dest" >> "$B/adopted.list"; continue; fi
+  [ -e "$R$dest" ] || continue
+  [ -f "$OLD" ] && awk -F'\t' -v d="$dest" '$3 == d { f = 1 } END { exit !f }' "$OLD" && continue
+  if cmp -s "$B/$src" "$R$dest"; then
+    echo "$dest" >> "$B/adopted.list"
+    M node.preflight.adopted dest "$dest" plane "$plane"
+  else
+    foreign+=("$dest ($plane)")
+  fi
+done < "$B/manifest.tsv"
+if [ ${#foreign[@]} -gt 0 ]; then
+  M node.preflight.foreign >&2
+  printf '  %s\n' "${foreign[@]}" >&2
+  M node.preflight.foreign_hint >&2
+  exit 3
+fi
+if [ -n "${BOARD_OWNER:-}" ]; then
+  if [ ! -f "$R/etc/systemd/system/witness-board.socket" ] || [ ! -f "$R/etc/witness-board/tokens.json" ]; then
+    M node.preflight.board_missing owner "$BOARD_OWNER" >&2
+    exit 4
+  fi
+  for t in writer read; do
+    src=$(awk -F'\t' -v d="/etc/anchor-core/eye/$t.token" '$3 == d { print $2 }' "$B/manifest.tsv")
+    h=$(tr -d '[:space:]' < "$B/$src" | sha256sum | cut -d' ' -f1)
+    if ! grep -q "\"$h\"" "$R/etc/witness-board/tokens.json"; then
+      M node.preflight.board_token owner "$BOARD_OWNER" t "$t" h "${h:0:12}" >&2
+      exit 4
+    fi
+  done
+  M node.preflight.board_ok owner "$BOARD_OWNER"
+fi
+# 3. Plugin preflights (hooks/preflight.d of the bundle, CONTRACT §3): a non-zero hook code is the preflight code,
+#    the node is not touched
+for h in "$B"/plugins/*/hooks/preflight.d/*; do
+  [ -x "$h" ] || continue
+  ANCHOR_BUNDLE="$B" ANCHOR_ROOT="$R" ANCHOR_MESSAGES="$B/messages.sh" ANCHOR_PLUGIN_DIR="${h%/hooks/preflight.d/*}" \
+    ANCHOR_NODE_JSON="$B/node.json" "$h" < "$B/node.json" || exit $?
+done
+echo "[preflight] ok"

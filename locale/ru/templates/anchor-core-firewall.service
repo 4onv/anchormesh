@@ -1,0 +1,17 @@
+# anchor-core: фильтр опоры (таблицы inet anchor_core и ip anchor_core_nat) — до подъёма сети.
+# nftables.service не используется: его /etc/nftables.conf делает flush ruleset.
+[Unit]
+Description=anchor-core firewall (inet anchor_core, ip anchor_core_nat)
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/anchor-core/nft/anchor-core.nft
+ExecStop=/bin/sh -c '/usr/sbin/nft delete table inet anchor_core 2>/dev/null; /usr/sbin/nft delete table ip anchor_core_nat 2>/dev/null; true'
+
+[Install]
+WantedBy=sysinit.target

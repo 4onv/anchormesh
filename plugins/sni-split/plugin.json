@@ -1,0 +1,10 @@
+{
+ "name": "sni-split",
+ "namespace": "door",
+ "about": "Shares public :443 between the anchor door and one more TLS service on the same host: nginx stream + ssl_preread routes by SNI (door names and empty SNI -> the door, everything else -> the backend).",
+ "render": "render.py",
+ "phases": [
+  "preflight",
+  "remove"
+ ]
+}

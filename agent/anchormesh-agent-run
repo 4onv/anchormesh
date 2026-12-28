@@ -1,0 +1,53 @@
+#!/bin/sh
+# anchormesh-agent-run — start the site agent; on OpenWrt first bring back what a sysupgrade took away.
+#   anchormesh-agent-run [agent options]          (the procd service runs it: /etc/init.d/anchormesh-agent)
+#   anchormesh-agent-run --check                  exit 0 when the dependencies are in place
+#
+# A sysupgrade flashes a new firmware: the packages installed by hand are gone, the files of the keep list
+# (/lib/upgrade/keep.d/anchormesh: the state /etc/anchormesh, the product, this service and its boot link) come back
+# from the configuration backup. The service then finds python3, wireguard-tools, ip-full or babeld missing and
+# installs them from the package feed of the new firmware (apk on 25.12+, opkg before), retrying with a backoff
+# while the uplink is not up yet; then the agent starts with the state it had and the site is back in the cluster.
+# POSIX sh (busybox ash is enough); no python needed before the dependencies are back.
+HERE=$(cd "$(dirname "$0")" && pwd)
+DEPS_FILE="$HERE/openwrt-deps"
+log() { logger -t anchormesh "$*" 2>/dev/null; echo "anchormesh: $*" >&2; }
+
+deps_ok() {
+	command -v python3 >/dev/null 2>&1 || return 1
+	python3 -c 'import urllib.request, email.utils, logging, json, hashlib, encodings.idna, ssl' >/dev/null 2>&1 || return 1
+	command -v wg >/dev/null 2>&1 || return 1
+	ip -V 2>&1 | grep -q iproute2 || return 1
+	command -v babeld >/dev/null 2>&1 || return 1
+	# the WireGuard module of the running kernel (kmod-wireguard on OpenWrt)
+	if ip link add amdepchk0 type wireguard >/dev/null 2>&1; then ip link del amdepchk0 >/dev/null 2>&1; else return 1; fi
+	return 0
+}
+
+restore() {
+	deps=$(sed -e 's/#.*//' "$DEPS_FILE" 2>/dev/null | tr '\n' ' ')
+	[ -n "$deps" ] || { log "no dependency list $DEPS_FILE"; return 1; }
+	log "dependencies missing (after a firmware upgrade?): installing $deps"
+	if command -v apk >/dev/null 2>&1; then
+		apk update >/dev/null 2>&1 && apk add $deps
+	elif command -v opkg >/dev/null 2>&1; then
+		opkg update >/dev/null 2>&1 && opkg install $deps
+	else
+		log "neither apk nor opkg: install $deps yourself"; return 1
+	fi
+}
+
+if [ "${1:-}" = "--check" ]; then deps_ok; exit $?; fi
+if [ -f /etc/openwrt_release ]; then
+	n=0
+	until deps_ok; do
+		if restore && deps_ok; then
+			log "dependencies restored"
+			break
+		fi
+		n=$((n + 1)); d=$((n * 30)); [ $d -gt 300 ] && d=300
+		log "dependencies not restored yet (attempt $n), next try in ${d}s"
+		sleep $d
+	done
+fi
+exec /usr/bin/anchormesh agent "$@"

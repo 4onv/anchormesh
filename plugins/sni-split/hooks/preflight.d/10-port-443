@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# sni-split preflight (before apply.sh changes anything): public :443 will be taken by nginx stream. If something
+# else holds :443 (the future backend still listening on 0.0.0.0:443), nginx would not start: move the backend to its
+# own 127.0.0.1:<port> first (under a timed rollback), then apply. Otherwise exit 5, the node is not changed.
+set -uo pipefail
+. "${ANCHOR_BUNDLE:?}/env.sh"
+. "${ANCHOR_MESSAGES:-$ANCHOR_BUNDLE/messages.sh}" 2>/dev/null || M() { echo "$1"; }
+[ -n "${DOOR_SPLIT:-}" ] && [ -z "${ANCHOR_ROOT:-}" ] || exit 0
+busy=$(ss -Hltnp 'sport = :443' 2>/dev/null | grep -v '"nginx"' || true)
+if [ -n "$busy" ]; then
+  M sni_split.preflight.busy backend "$DOOR_SPLIT" >&2
+  echo "$busy" | sed 's/^/  /' >&2
+  exit 5
+fi
+M sni_split.preflight.ok backend "$DOOR_SPLIT"

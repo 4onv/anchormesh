@@ -1,0 +1,6 @@
+{
+ "name": "door-vhost",
+ "namespace": "door_vhost",
+ "about": "The anchor door as one more vhost of a host nginx that already serves its own names on :443: no default_server (the host keeps its default), listen parameters like the host vhosts (e.g. `ssl http2` for nginx < 1.25, where `http2 on` is unknown).",
+ "render": "render.py"
+}

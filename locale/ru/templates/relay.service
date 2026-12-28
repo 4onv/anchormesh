@@ -1,0 +1,17 @@
+# @HEADER@
+# См. @NAME@.socket. systemd-socket-proxyd — из поставки systemd, пакетов не ставит; имя апстрима
+# резолвится на каждое соединение — смена адреса подхватывается без правки юнита.
+[Unit]
+Description=@NAME@: TCP-ретранслятор к @TO@
+Requires=@NAME@.socket
+After=@NAME@.socket
+
+[Service]
+ExecStart=/lib/systemd/systemd-socket-proxyd --connections-max=@MAXCONN@ @UPSTREAM@
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+RestrictAddressFamilies=@AF@

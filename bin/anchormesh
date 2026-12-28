@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""anchormesh - joining by token: init -> join -> site token (CONTRACT §7.7). Runs ON the node, as root.
+
+    anchormesh init  --name N --endpoint HOST:PORT [--join HOST:PORT] [--cidr 10.100.0.0/24]
+                     [--wg-if am0] [--listen-port 51820]          create the cluster on the first anchor
+                     [--prefix-len 20]                            (the largest site prefix: /20 by default)
+    anchormesh token anchor|site [--name N] [--ttl 1h]            issue a join token (printed once; ttl <= 24h;
+                     [--prefix CIDR ...]                          --name binds it to one node name; a site token
+                                                                  carries the prefixes the site may route - it takes
+                                                                  them or narrower ones, nothing else)
+    anchormesh join  TOKEN --name N [--endpoint HOST:PORT --join HOST:PORT]  (anchor token)
+                     [--prefix CIDR ...]                          (site token: LAN prefixes routed to the site; inside
+                                                                  the token's prefixes; none given - the token's)
+                     [--wg-if am0] [--listen-port 51820]          a clean node joins by a token
+    anchormesh up    --host NAME --public-ipv4 IP [--uplink IF] [--watchdog hw|softdog] [--artifacts DIR] [--wb FILE]
+                     [--site DIR] [--rollback-s 300] [--flow-port P] [--no-board]  an anchor installs the core bundle
+                                                                  on itself: its own row from the join state, render
+                                                                  and apply.sh locally (no admin machine, no SSH;
+                                                                  secrets stay in the state; --no-board: no pulse board)
+    anchormesh confirm                                            disarm the access safeguard of the last apply - run
+                                                                  it from a NEW ssh session (it proves the login works)
+    anchormesh verify                                             the same verify as `provision-anchor verify`, locally
+    anchormesh render OUT                                         render the bundle of row.json into OUT (inspection)
+    anchormesh serve [--public 127.0.0.1:7947 [--member-port 7946]]   anchor service; with --public (the unit of the
+                     [--listen 0.0.0.0:7946] [--sync-s 30]        bundle): join behind the door on loopback, member
+                                                                  endpoints on the carrier address only; bare --listen:
+                                                                  one listener for both (v1); + member sync loop
+    anchormesh sync                                               pull the member list over the carrier once
+    anchormesh agent [--interval 30] [--once]                     site agent (Linux, OpenWrt): keeps the carrier up,
+                                                                  learns anchors, reports health to the anchors
+    anchormesh site  [--transport udp|wss] [--mtu N|auto] [--mss on|off] [--policy closed|open]
+                     [--allow CIDR ...] [--disallow CIDR ...] [--forward on|off] [--lan-zone Z]
+                     [--rollback-s 300] [--auto-confirm]          site agent v2: carrier transport, MTU/MSS, filter zone
+                                                                  (closed between sites by default), forwarding — every
+                                                                  change armed with a rollback timer
+    anchormesh site  show | confirm | rollback                    settings and state; confirm (from a NEW session) or
+                                                                  roll back the armed change now
+    anchormesh flow  [--bytes N] [--json]                         the probe "data flows" to every anchor publishing it
+                                                                  (>= 64 KiB each way; `up --flow-port P` publishes it)
+    anchormesh wss   URL | --clear                                an anchor publishes its WSS carrier door
+                                                                  (wss://HOST[:PORT]/PATH; `up` does it itself)
+    anchormesh remove NAME                                        an anchor removes a member: a tombstone that the other
+                                                                  anchors take by sync (it never comes back); its links,
+                                                                  peers and routes go everywhere
+    anchormesh member NAME [--address IP|auto] [--prefix CIDR ... | --no-prefixes] [--endpoint HOST:PORT] [--cost N]
+                     [--tag T ... | --no-tags]                    an anchor changes a member record (a new version wins
+                                                                  on every anchor); a moved site keeps its link, its
+                                                                  former address is let in for the move grace; tags of
+                                                                  a site are what the policy between sites selects
+    anchormesh anchor-set [show] [--json]                         the trusted anchor set: the signed document pinning
+                                                                  the anchors the sites use (none - every anchor of the
+                                                                  member list is trusted, legacy)
+    anchormesh anchor-set approve NAME | revoke NAME              an anchor with the cluster key pins an anchor of the
+                                                                  member list in the document / takes it out: a new
+                                                                  signed version, carried to every member by sync; the
+                                                                  sites follow without an agent restart. Revoking the
+                                                                  last entry is refused - remove the document itself:
+    anchormesh anchor-set drop --yes                              trust is the member list again (legacy)
+    anchormesh policy [show] [--json]                             policy between sites: closed by default, the rules,
+                                                                  the tags of sites and the pairs they open
+    anchormesh policy allow|remove FROM TO                        an anchor adds/removes a rule: FROM may connect to TO
+                                                                  (selectors: '*', tag:T, site:NAME); a new version
+                                                                  wins on every anchor, sites get what they let in
+    anchormesh leave [--force]                                    this node leaves: tells the anchors, then removes its
+                                                                  carrier, links, babeld, site filter (state kept aside)
+    anchormesh lifetime [--ttl 30d|off] [--ghost 1d|off] [--move 1d]  member lifetime of this anchor: not seen for ttl -
+                                                                  expired; never seen ghost after admission - a ghost
+    anchormesh expire                                             one lifetime round now (the service runs it each sync)
+    anchormesh limits [--prefix-len N]                            the largest site prefix this anchor admits (set it on
+                                                                  every anchor; joining anchors inherit it)
+    anchormesh status [--json]                                    members, WireGuard handshakes and health
+    anchormesh rekey [--drain-s 20] [--settle-s 8] [--wait-s 120] a new WireGuard key for this node (site or anchor)
+                     [--json]                                     without a loss: Babel is drained off each link before
+                                                                  it switches; the old key is retired cluster-wide (run
+                                                                  it again to finish a broken rotation; babel clusters)
+    anchormesh cluster-key prepare [--json]                       make a retry ticket before rotating on this anchor
+    anchormesh cluster-key rotate --ticket T [--json]             reuse the same ticket after a lost reply
+    anchormesh cluster-key [show|rotate] [--json]                 the generation of the cluster key; rotate (any anchor):
+                                                                  a new key, the other anchors fetch it over the
+                                                                  carrier, tokens of the old one are refused
+    anchormesh version [--check] [--json]                         this build: version, protocol window, state format;
+                                                                  what the members run; --check (a NEW build, before it
+                                                                  is installed): exit 1 unless it talks to all of them
+    anchormesh drain [on|off] [--ttl 600] [--wait-s 90] [--json]  an anchor moves the sites off itself (Babel dropped on
+                                                                  its site links, lifts by itself after ttl) before a
+                                                                  step that restarts its data plane; off - back
+    anchormesh backup [FILE|-]                                    a copy of the state (tar.gz with a manifest and sha256;
+                                                                  0600 - it carries the keys); default
+                                                                  /var/backups/anchormesh/<name>-<time>.tar.gz
+    anchormesh restore FILE|- [--force] [--check]                 the copy becomes the state of a clean node (checked
+                                                                  first; --force keeps an existing state aside); then
+                                                                  `up` / the agent service brings the node back
+    anchormesh uninstall [--force] [--keep-state] [--keep-product] [--purge-deps]  leave, then remove what the product
+                                                                  installed (packages it pulled in stay unless --purge-deps):
+                                                                  the core bundle of `up`, units, filter tables, links,
+                                                                  the agent service, commands, product, state; checks
+                                                                  for leftovers (exit 1 if any); management untouched
+    anchormesh logs [-n 100] [-f] [--since T] [--show]            the journal of the product (systemd: units
+                                                                  anchormesh-*, anchor-*, wg-quick@<carrier>;
+                                                                  OpenWrt: logread -e anchormesh)
+    anchormesh row [--full]                                      the `carrier` block of a core node row; --full: the
+                                                                  whole row of `up` (secret references only)
+
+Common option: --state DIR (default /etc/anchormesh, $ANCHORMESH_STATE). Secrets (wg.key, cluster.key) stay in the
+state directory (0600); tokens are printed once and stored nowhere. Exit codes: 0 ok, 1 refused/failed, 2 usage.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import anchor_core as ac  # noqa: E402
+import anchor_join as aj  # noqa: E402
+import anchor_policy as apol  # noqa: E402
+import anchor_rekey as ark  # noqa: E402
+import anchor_trust as atr  # noqa: E402
+import anchor_version as av  # noqa: E402
+import anchor_ops as aops  # noqa: E402
+import anchor_up as au  # noqa: E402
+from anchor_i18n import T  # noqa: E402
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def cmd_init(a, st):
+    join = a.join or f"{a.endpoint.rsplit(':', 1)[0]}:{aj.JOIN_PORT}"
+    c = aj.init(st, a.name, a.endpoint, join, a.cidr, a.wg_if, a.listen_port, routing=a.routing, cost=a.cost,
+                plen=a.prefix_len, babel_port=a.babel_port)
+    log(T("join.cli.init_ok", name=a.name, cluster=c["id"], cidr=c["cidr"], address=st.self_member()["address"],
+          wg_if=c["wg_if"], join=join))
+    return 0
+
+
+def cmd_token(a, st):
+    st.load()
+    if st.role != "anchor":
+        raise aj.JoinError("not_anchor", 403, name=st.name)
+    token, p = aj.issue_token(st, a.purpose, aj.parse_ttl(a.ttl), a.name, prefixes=a.prefix)
+    print(token)
+    print(T("join.cli.token_issued", purpose=p["p"], id=p["id"], name=p["n"] or "*",
+            exp=time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(p["exp"])), ep=", ".join(p["ep"])),
+          file=sys.stderr)
+    return 0
+
+
+def cmd_join(a, st):
+    c = aj.join(st, a.token, a.name, a.endpoint, a.join, a.prefix or (), a.wg_if, a.listen_port, log=log, cost=a.cost)
+    me = st.self_member()
+    log(T("join.cli.join_ok", name=me["name"], role=me["role"], cluster=c["id"], address=me["address"],
+          via=me["via"], peers=len(aj.peer_view(st))))
+    return 0
+
+
+def cmd_serve(a, st):
+    aj.serve(st, a.listen, a.sync_s, log=log, public=a.public, member_port=a.member_port)
+    return 0
+
+
+def cmd_up(a, st):
+    given = {"host": a.host, "public_ipv4": a.public_ipv4, "uplink": a.uplink, "watchdog": a.watchdog,
+             "artifacts": a.artifacts, "wb": a.wb, "site": a.site, "rollback_s": a.rollback_s,
+             "flow_port": a.flow_port, "board": False if a.no_board else None}
+    try:
+        rc = au.apply(st, given, log=log)
+    except ac.NodeError as e:
+        raise aj.JoinError("up_render", 400, err=e)
+    if rc != 0:
+        log(T("join.up.failed", code=rc))
+        return 1
+    up = au.read_trusted(st, au.UP_FILE, {})
+    log(T("join.up.ok", name=st.name, s=up.get("rollback_s", 300)))
+    return 0
+
+
+def cmd_confirm(a, st):
+    rc = au.confirm()
+    log(T("join.up.confirmed") if rc == 0 else T("join.up.confirm_failed", code=rc))
+    return 0 if rc == 0 else 1
+
+
+def cmd_verify(a, st):
+    return au.verify()
+
+
+def cmd_render(a, st):
+    try:
+        s = au.render_only(st, a.out)
+    except ac.NodeError as e:
+        raise aj.JoinError("up_render", 400, err=e)
+    print(json.dumps(s, ensure_ascii=False))
+    return 0
+
+
+def cmd_sync(a, st):
+    st.load()
+    n = aj.sync_once(st, log)
+    log(T("join.cli.sync", n=n, members=len(st.members)))
+    return 0 if n else 1
+
+
+def cmd_agent(a, st):
+    h = aj.agent(st, a.interval, a.once, log=log)
+    return 0 if not a.once or h.get("state") == "ok" else 1
+
+
+def cmd_site(a, st):
+    import anchor_site as asite
+    st.load()
+    if st.role != "site":
+        raise aj.JoinError("not_site", 403, name=st.name)
+    if a.action == "show":
+        print(json.dumps(asite.state(st), indent=1, ensure_ascii=False))
+        return 0
+    if a.action == "confirm":
+        ok = asite.confirm(st, log, a.id)
+        if not ok:
+            log(T("site.confirm_refused" if asite.armed(st) else "site.nothing_armed"))
+        return 0 if ok else 1
+    if a.action == "rollback":
+        if a.after:
+            time.sleep(a.after)
+        return 0 if asite.do_rollback(st, a.id, log, "timer" if a.id else "manual") else 1
+    new = dict(st.read_json(asite.SITE_FILE, {}) or {})
+    for k, v in (("transport", a.transport), ("policy", a.policy), ("lan_zone", a.lan_zone), ("wstunnel", a.wstunnel),
+                 ("rollback_s", a.rollback_s)):
+        if v is not None:
+            new[k] = v
+    if a.direct_wg:
+        import anchor_direct as ad
+        new["direct"] = dict(zip(ad.KEYS, a.direct_wg))
+    if a.no_direct_wg:
+        new.pop("direct", None)
+    if a.mtu is not None:
+        try:
+            new["mtu"] = None if a.mtu == "auto" else int(a.mtu)
+        except ValueError:
+            raise aj.JoinError("site_bad", 400, k="mtu", v=a.mtu)
+    for k, v in (("mss_clamp", a.mss), ("forward", a.forward)):
+        if v is not None:
+            new[k] = v == "on"
+    allow = list(new.get("allow", [])) + list(a.allow or [])
+    drop = set()
+    for x in a.disallow or []:
+        try:
+            drop.add(str(aj.ipaddress.IPv4Network(x, strict=False)))
+        except ValueError:
+            raise aj.JoinError("site_bad", 400, k="allow", v=x)
+    new["allow"] = allow
+    cfg = asite.validate(st, new)
+    cfg["allow"] = [x for x in cfg["allow"] if x not in drop]
+    rs = cfg["rollback_s"]
+    pending = asite.change(st, cfg, rs, a.auto_confirm, log)
+    if not a.auto_confirm:
+        log(T("site.confirm_hint", s=rs, rid=pending["id"]))
+        return 0
+    end = time.time() + min(60, rs // 2)   # well before the timer: an answer after it is too late
+    while time.time() < end:
+        _, reach = aj.pick_via(st)
+        if any(reach.values()):
+            return 0 if asite.confirm(st, log, pending["id"], automatic=True) else 1
+        time.sleep(2)
+    log(T("site.auto_wait", s=rs))
+    return 1
+
+
+def cmd_flow(a, st):
+    """The probe "data flows" (CONTRACT §10 item 5) from this node to every anchor publishing it: exit 0 - each
+    path moved the bytes both ways, 1 - a path stalled or broke, 2 - no anchor publishes the probe."""
+    st.load()
+    got = aj.flow_check(st, nbytes=a.bytes, stall=a.stall)
+    if a.json:
+        print(json.dumps(got, ensure_ascii=False, indent=1))
+    elif not got:
+        log(T("join.cli.flow_none"))
+    for n, r in sorted(got.items()):
+        if not a.json:
+            log(T("join.flow.ok" if r["ok"] else "join.flow.fail", name=n, target=r["target"], msg=r["msg"]))
+    if got:
+        old = st.read_json(aj.FLOW_FILE, {}) or {}
+        old.update(got)
+        st.write_json(aj.FLOW_FILE, old)
+    return 2 if not got else (0 if all(r["ok"] for r in got.values()) else 1)
+
+
+def cmd_wss(a, st):
+    st.load()
+    url = None if a.clear else a.url
+    if url is None and not a.clear:
+        raise aj.JoinError("wss_bad", 400, v="")
+    changed = aj.set_wss(st, url)
+    log(T("join.cli.wss", name=st.name, wss=url or "-", changed=changed))
+    return 0
+
+
+def cmd_status(a, st):
+    st.load()
+    hs = aj.handshakes(st)
+    now = int(time.time())
+    reps = st.read_json("reports.json", {}) or {}
+    rows = []
+    for m in st.members:
+        h = hs.get(m["public_key"])
+        r = {"name": m["name"], "role": m["role"], "address": m["address"], "public_key": m["public_key"],
+             "self": m["name"] == st.name,
+             "handshake_s": (now - h) if h else None, "prefixes": m.get("prefixes", [])}
+        if m["name"] in reps:   # the member's own health report (anchors keep them)
+            rep = reps[m["name"]]
+            r["report"] = dict(rep, age_s=now - rep["received"])
+        rows.append(r)
+    vs = aj.cluster_versions(st)
+    for r in rows:
+        if r["name"] in vs:
+            r["version"], r["proto"] = vs[r["name"]]["version"], vs[r["name"]]["proto"]
+    own = st.read_json("health.json")
+    tombs = st.cluster.get("tombstones", [])
+    if a.json:
+        out = {"cluster": st.cluster["id"], "self": st.name, "members": rows, "tombstones": tombs,
+               "version": av.info()}
+        if st.role == "anchor":
+            out["cluster_key"] = aj.has_key(st)
+            out["cluster_key_gen"] = ark.show(st)
+        if ark.pending(st):
+            out["rekey"] = ark.pending(st)
+        if st.cluster.get("removed"):
+            out["removed"] = st.cluster["removed"]
+        if own:
+            out["health"] = own
+        print(json.dumps(out, indent=1))
+        return 0
+    for r in rows:
+        hsv = T("join.cli.status_self") if r["self"] else (T("join.cli.status_hs", s=r["handshake_s"])
+                                                             if r["handshake_s"] is not None else T("join.cli.status_nohs"))
+        rep = T("join.cli.status_report", state=r["report"]["state"], platform=r["report"]["platform"],
+                age=r["report"]["age_s"]) if "report" in r else ""
+        ver = T("join.cli.status_version", version=r["version"] or T("join.version.before")) if "version" in r else ""
+        log(f"{r['name']:24} {r['role']:6} {r['address']:18} {hsv} {' '.join(r['prefixes'])} {rep} {ver}".rstrip())
+        if r.get("report", {}).get("skew_s"):
+            log(T("join.serve.clock_skew", name=r["name"], skew=r["report"]["skew_s"], max=aj.CLOCK_SKEW))
+    mixed = {}
+    for n, v in vs.items():
+        mixed.setdefault(v["version"] or T("join.version.before"), []).append(n)
+    if len(mixed) > 1:
+        log(T("join.version.mixed", list="; ".join(f"{k}: {', '.join(sorted(v))}" for k, v in sorted(mixed.items()))))
+    if st.role == "anchor" and not aj.has_key(st):
+        log(T("join.serve.key_missing"))
+    if st.role == "anchor" and ark.stale(st):
+        log(T("join.err.key_stale", gen=ark.stale(st)["gen"], by=ark.stale(st)["by"]))
+    if ark.pending(st):
+        log(T("join.rekey.pending", done=", ".join(ark.pending(st).get("done", [])) or "-"))
+    for t in tombs:
+        log(T("join.cli.status_tomb", name=t["name"], role=t["role"], reason=t["reason"], by=t["by"],
+              at=time.strftime("%Y-%m-%d %H:%M", time.localtime(t["removed"]))))
+    if st.cluster.get("removed"):
+        log(T("join.cli.status_removed", reason=st.cluster["removed"]["reason"], by=st.cluster["removed"]["by"]))
+    if own:
+        log(T("join.cli.status_health", state=own["state"], age=now - own["ts"],
+              reported=", ".join(own.get("reported_to", [])) or "-"))
+        if own.get("held"):
+            log(T("join.route.held", list="; ".join(own["held"])))
+        if own.get("via"):
+            log(T("join.cli.status_via", via=own["via"], routes=" ".join(st.cluster.get("routes", [])) or "-"))
+    return 0
+
+
+def cmd_version(a, st):
+    """This build's version, protocol window and state format; with a state - what the members run, and with --check
+    whether this build works with every one of them (run by a new build before it is installed)."""
+    out = dict(av.info())
+    ok = True
+    if st.exists():
+        st.load()   # a state of a newer format is refused here (state_newer): no downgrade over it
+        vs = aj.cluster_versions(st)
+        ok, old, unknown, above = aj.upgrade_check(st, live=a.check)
+        if a.check:
+            vs.update(aj.probe_versions(st))
+        lost, noprobe = aj.wrap_check(st, vs)   # the carrier wrapper (CONTRACT §10) in the check of an upgrade
+        out.update(state_dir=st.dir, self=st.name, written_by=st.cluster.get("product", ""),
+                   members={m["name"]: dict(vs.get(m["name"], {}), role=m["role"]) for m in st.members},
+                   check={"ok": ok, "old": old, "unknown": unknown, "above": above, "wrap_lost": lost,
+                          "noprobe": noprobe})
+    if a.json:
+        print(json.dumps(out, indent=1))
+        return 1 if a.check and not ok else 0
+    log(T("join.version.this", **av.info()))
+    if "members" in out:
+        for m in st.members:
+            v = out["members"][m["name"]]
+            if "proto" not in v:
+                log(T("join.version.unknown", name=m["name"], role=m["role"], version="?"))
+                continue
+            mark = "" if av.compatible(v["proto"]) else T("join.version.old_mark")
+            log(T("join.version.member", name=m["name"], role=m["role"],
+                  version=v["version"] or T("join.version.before"), proto=v["proto"],
+                  carrier="+".join(v.get("carrier") or ["?"]) + ("?" if v.get("carrier_known") is False else ""),
+                  mark=mark))
+        if a.check:
+            c = out["check"]
+            if c["old"]:
+                log(T("join.version.check_old", names=", ".join(c["old"]), proto_min=av.PROTO_MIN))
+            if c["above"]:
+                log(T("join.version.check_above", names=", ".join(c["above"]), proto=av.PROTO))
+            if c["unknown"]:
+                log(T("join.version.check_unknown", names=", ".join(c["unknown"])))
+            if c["wrap_lost"]:
+                log(T("join.version.check_wrap", names=", ".join(c["wrap_lost"])))
+            if c["noprobe"]:
+                log(T("join.version.check_noprobe", names=", ".join(c["noprobe"]), need=av.WRAP_PROTO))
+            if ok:
+                log(T("join.version.check_ok", **av.info()))
+    return 1 if a.check and not ok else 0
+
+
+def cmd_drain(a, st):
+    out = ark.maintenance_drain(st, on=a.op == "on", ttl=a.ttl, wait_s=a.wait_s, log=log)
+    if a.json:
+        print(json.dumps(out, indent=1))
+    return 1 if out.get("left") else 0   # routes still through this anchor: not drained, do not restart it
+
+
+def cmd_rekey(a, st):
+    out = ark.rekey(st, log=log, drain_s=a.drain_s, settle_s=a.settle_s, wait_s=a.wait_s)
+    if a.json:
+        print(json.dumps(out, indent=1))
+    return 0
+
+
+def cmd_cluster_key(a, st):
+    if a.op == "prepare":
+        ticket = ark.prepare_rotation(st)
+        print(json.dumps({"ticket": ticket}) if a.json else ticket)
+        return 0
+    if a.op == "rotate":
+        result = ark.rotate_cluster_key(st, log=(lambda _: None) if a.json else log, ticket=a.ticket)
+        s = dict(result, held=True, stale=None)
+    else:
+        s = ark.show(st)
+    if a.json:
+        print(json.dumps(s, indent=1))
+        return 0
+    log(T("join.ckey.show", gen=s["gen"], fp=s["fp"] or "-", by=s["by"] or "-",
+          at=time.strftime("%Y-%m-%d %H:%M", time.localtime(s["changed"])) if s["changed"] else "-"))
+    if s["stale"]:
+        log(T("join.err.key_stale", gen=s["stale"]["gen"], by=s["stale"]["by"]))
+    return 0
+
+
+def cmd_remove(a, st):
+    t = aj.remove_member(st, a.name, log=log)
+    log(T("join.cli.removed", name=t["name"], by=t["by"]))
+    return 0
+
+
+def cmd_member(a, st):
+    prefixes = [] if a.no_prefixes else a.prefix
+    tags = [] if a.no_tags else a.tag
+    m = aj.update_member(st, a.name, address=a.address, prefixes=prefixes, endpoint=a.endpoint, cost=a.cost,
+                         tags=tags, log=log)
+    if m is None:
+        log(T("join.cli.member_same", name=a.name))
+    else:
+        log(T("join.cli.member_ok", name=m["name"], rev=m.get("rev", 0), address=m["address"],
+              prefixes=" ".join(m.get("prefixes", [])) or "-"))
+        if m["role"] == "site":
+            log(T("join.cli.member_tags", name=m["name"], tags=" ".join(m.get("tags", [])) or "-"))
+    return 0
+
+
+def cmd_anchor_set(a, st):
+    st.load()
+    if a.op == "approve":
+        if not a.name:
+            print(T("join.cli.error", code="usage", err="anchor-set approve NAME"), file=sys.stderr)
+            return 2
+        if atr.approve(st, a.name, log=log) is None:
+            log(T("join.cli.trust_same", name=a.name))
+        return 0
+    if a.op == "revoke":
+        if not a.name:
+            print(T("join.cli.error", code="usage", err="anchor-set revoke NAME"), file=sys.stderr)
+            return 2
+        if atr.revoke(st, a.name, log=log) is None:
+            log(T("join.cli.trust_same", name=a.name))
+        return 0
+    if a.op == "drop":
+        if not a.yes:
+            print(T("join.cli.error", code="usage", err=T("join.cli.trust_drop_yes")), file=sys.stderr)
+            return 2
+        atr.drop(st, log=log)
+        return 0
+    v = atr.show(st)
+    if a.json:
+        print(json.dumps(v, indent=1))
+        return 0
+    d = v["document"]
+    if d is None:
+        log(T("join.cli.trust_none"))
+        if v.get("dropped"):
+            dr = v["dropped"]
+            log(T("join.cli.trust_dropped", by=dr["by"] or "-",
+                  at=time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(dr["changed"] or 0))))
+        return 0
+    sig = {"ok": T("join.cli.trust_sig_ok"), "bad": T("join.cli.trust_sig_bad"),
+           "old_key": T("join.cli.trust_sig_old"), None: T("join.cli.trust_sig_site")}[d["signature"]]
+    log(T("join.cli.trust_head", rev=d["rev"], by=d["by"] or "-",
+          at=time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(d["changed"] or 0)), kg=d["kg"], sig=sig))
+    for e in d["anchors"]:
+        log(T("join.cli.trust_entry", name=e["name"], key=e["key"][:12], address=e["address"],
+              endpoint=e["endpoint"], status=T(f"join.cli.trust_st_{e['status']}")))
+    if st.role == "site":
+        log(T("join.cli.trust_effective", names=", ".join(v["effective"]) or "-"))
+    return 0
+
+
+def cmd_policy(a, st):
+    st.load()
+    if a.op in ("allow", "remove"):
+        if not a.frm or not a.to:
+            print(T("join.cli.error", code="usage", err="policy allow|remove FROM TO"), file=sys.stderr)
+            return 2
+        if apol.change(st, a.op, a.frm, a.to, log=log) is None:
+            log(T("join.cli.policy_same"))
+        return 0
+    v = apol.show(st)
+    if a.json:
+        print(json.dumps(v, indent=1))
+        return 0
+    log(f"policy between sites: default closed, version {v['rev']}" + (f" ({v['by']})" if v.get("by") else ""))
+    for r in v["rules"]:
+        log(f"  allow {r['from']} -> {r['to']}")
+    for n, t in sorted(v["tags"].items()):
+        log(f"  site {n}: tags {' '.join(t) or '-'}")
+    for x in v["pairs"]:
+        log(f"  open {x}")
+    return 0
+
+
+def cmd_leave(a, st):
+    aj.leave(st, force=a.force, log=log)
+    return 0
+
+
+def secs(v):
+    if v is None:
+        return None
+    return 0 if v in ("off", "0") else aj.parse_ttl(v, limit=None)
+
+
+def cmd_lifetime(a, st):
+    lt = aj.set_lifetime(st, ttl_s=secs(a.ttl), ghost_s=secs(a.ghost), move_s=secs(a.move))
+    log(T("join.cli.lifetime", **lt))
+    return 0
+
+
+def cmd_limits(a, st):
+    lim = aj.set_limits(st, a.prefix_len)
+    log(T("join.cli.limits", **lim))
+    return 0
+
+
+def cmd_expire(a, st):
+    st.load()
+    n = aj.sync_once(st, log)
+    gone = aj.expire(st, n, log=log)
+    log(T("join.life.expired", names=", ".join(gone)) if gone else T("join.cli.expired_none"))
+    return 0
+
+
+def cmd_row(a, st):
+    st.load()
+    if a.full:
+        row = au.read_trusted(st, au.ROW_FILE)
+        if row is None:
+            raise aj.JoinError("no_row", 400, dir=st.dir)
+        print(json.dumps(row, indent=1, ensure_ascii=False))
+        return 0
+    print(json.dumps({"carrier": aj.carrier_row(st)}, indent=1))
+    return 0
+
+
+def cmd_backup(a, st):
+    aops.backup(st, a.file, log=log)
+    return 0
+
+
+def cmd_restore(a, st):
+    aops.restore(st, a.file, force=a.force, check_only=a.check, log=log)
+    return 0
+
+
+def cmd_uninstall(a, st):
+    _, rest = aops.uninstall(st, force=a.force, keep_state=a.keep_state, keep_product=a.keep_product,
+                             purge_deps=a.purge_deps, log=log)
+    return 1 if rest else 0
+
+
+def cmd_logs(a, st):
+    argv = aops.logs(st, lines=a.lines, follow=a.follow, since=a.since, show=a.show)
+    if a.show:
+        print(" ".join(argv))
+        return 0
+    return argv
+
+
+def main(argv):
+    if argv[:1] == ["management"]:
+        import anchor_management
+        return anchor_management.main(argv[1:])
+    ap = argparse.ArgumentParser(prog="anchormesh", description=__doc__.split("\n")[0])
+    ap.add_argument("--state", help="state directory (default /etc/anchormesh, $ANCHORMESH_STATE)")
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("management", help="independent administrative paths (management --help)")
+    p = sp.add_parser("init")
+    p.add_argument("--name", required=True)
+    p.add_argument("--endpoint", required=True, help="public HOST:PORT of the carrier WireGuard")
+    p.add_argument("--join", help=f"public HOST:PORT of the join endpoint (default HOST:{aj.JOIN_PORT})")
+    p.add_argument("--cidr", default="10.100.0.0/24")
+    p.add_argument("--wg-if", default="am0")
+    p.add_argument("--listen-port", type=int, default=51820)
+    p.add_argument("--routing", choices=aj.ar.ROUTINGS, default="babel",
+                   help="between sites: babel (equal anchors, default) or static (the thin path, deprecated)")
+    p.add_argument("--cost", type=int, help="babel: added by sites to the metric of routes through this anchor")
+    p.add_argument("--prefix-len", type=int, help=f"the largest site prefix (default /{aj.PREFIX_LEN})")
+    p.add_argument("--babel-port", type=int, help="babel: UDP port of Babel in the cluster (default 6696; another "
+                   "one when the anchor host already runs a babeld on 6696, e.g. anchor-core)")
+    p = sp.add_parser("token")
+    p.add_argument("purpose", choices=aj.PURPOSES)
+    p.add_argument("--name")
+    p.add_argument("--prefix", action="append", help="site: a prefix the site may route (repeatable)")
+    p.add_argument("--ttl", default=str(aj.DEFAULT_TTL))
+    p = sp.add_parser("join")
+    p.add_argument("token")
+    p.add_argument("--name", required=True)
+    p.add_argument("--endpoint", help="anchor: public HOST:PORT of its carrier WireGuard")
+    p.add_argument("--join", help=f"anchor: public HOST:PORT of its join endpoint (default HOST:{aj.JOIN_PORT})")
+    p.add_argument("--prefix", action="append", help="site: LAN prefix routed to the site (repeatable)")
+    p.add_argument("--wg-if", default="am0")
+    p.add_argument("--listen-port", type=int, default=51820)
+    p.add_argument("--cost", type=int, help="anchor, babel: added by sites to the metric of routes through it")
+    p = sp.add_parser("serve")
+    p.add_argument("--listen", help="bare form: one listener for the join and the member endpoints")
+    p.add_argument("--public", help="split form: HOST:PORT of the public join listener (loopback behind the door)")
+    p.add_argument("--member-port", type=int, help="split form: port of the member listener on the carrier address")
+    p.add_argument("--sync-s", type=int, default=30)
+    p = sp.add_parser("up")
+    p.add_argument("--host", help="public DNS name of the anchor (door name, row host)")
+    p.add_argument("--public-ipv4", help="public IPv4 address of the anchor")
+    p.add_argument("--uplink", help="uplink interface (default: the interface of the default route)")
+    p.add_argument("--watchdog", choices=("hw", "softdog"))
+    p.add_argument("--artifacts", help="directory of the binary artifacts (artifacts.json)")
+    p.add_argument("--wb", help="pulse board code file")
+    p.add_argument("--site", help="site settings directory (default: none)")
+    p.add_argument("--rollback-s", type=int)
+    p.add_argument("--flow-port", type=int, help="port of the probe \"data flows\" on the carrier address (carrier.flow)")
+    p.add_argument("--no-board", action="store_true", help="anchor without the pulse board (board: none in the row)")
+    sp.add_parser("confirm")
+    sp.add_parser("verify")
+    p = sp.add_parser("render")
+    p.add_argument("out")
+    sp.add_parser("sync")
+    p = sp.add_parser("agent")
+    p.add_argument("--interval", type=int, default=30, help="seconds between rounds")
+    p.add_argument("--once", action="store_true", help="one round; exit 0 only if every anchor is reached")
+    p = sp.add_parser("site")
+    p.add_argument("action", nargs="?", default="set", choices=("set", "show", "confirm", "rollback"))
+    p.add_argument("--transport", choices=("udp", "wss"))
+    p.add_argument("--mtu", help="carrier MTU 1280..1500 or auto (1420 udp, 1280 wss)")
+    p.add_argument("--mss", choices=("on", "off"), help="clamp TCP MSS to the route MTU")
+    p.add_argument("--policy", choices=("closed", "open"), help="new connections from the carrier (default closed)")
+    p.add_argument("--allow", action="append", help="prefix allowed in under `closed` (repeatable)")
+    p.add_argument("--disallow", action="append", help="remove an allowed prefix (repeatable)")
+    p.add_argument("--forward", choices=("on", "off"), help="switch IPv4 forwarding on (default on)")
+    p.add_argument("--lan-zone", help="OpenWrt: fw4 zone of the LAN (default lan)")
+    direct = p.add_mutually_exclusive_group()
+    direct.add_argument("--direct-wg", nargs=5, metavar=("WG", "LAN", "LOCAL", "REMOTE", "PROBE"),
+                        help="prefer an existing WireGuard tunnel for this advertised pair of LANs")
+    direct.add_argument("--no-direct-wg", action="store_true", help="remove the direct-link option")
+    p.add_argument("--wstunnel", help="wstunnel client binary (default: wstunnel in PATH)")
+    p.add_argument("--rollback-s", type=int, help="rollback timer of the change, s (default 300)")
+    p.add_argument("--auto-confirm", action="store_true", help="confirm by itself once an anchor answers")
+    p.add_argument("--id", help=argparse.SUPPRESS)
+    p.add_argument("--after", type=int, help=argparse.SUPPRESS)
+    p = sp.add_parser("flow")
+    p.add_argument("--bytes", type=int, default=65536, help="bytes each way (at least 65536)")
+    p.add_argument("--stall", type=float, default=5, help="no progress this long - stalled, s")
+    p.add_argument("--json", action="store_true")
+    p = sp.add_parser("wss")
+    p.add_argument("url", nargs="?")
+    p.add_argument("--clear", action="store_true")
+    p = sp.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    p = sp.add_parser("remove")
+    p.add_argument("name")
+    p = sp.add_parser("member")
+    p.add_argument("name")
+    p.add_argument("--address", help="site: new carrier address (IP or auto)")
+    p.add_argument("--prefix", action="append", help="site: the new LAN prefixes (repeatable; replace the old ones)")
+    p.add_argument("--no-prefixes", action="store_true", help="site: no LAN prefixes")
+    p.add_argument("--endpoint", help="anchor: new public HOST:PORT of its carrier")
+    p.add_argument("--cost", type=int, help="anchor: new cost (0 - none)")
+    p.add_argument("--tag", action="append", help="site: the new tags (repeatable; replace the old ones)")
+    p.add_argument("--no-tags", action="store_true", help="site: no tags")
+    p = sp.add_parser("anchor-set")
+    p.add_argument("op", nargs="?", default="show", choices=("show", "approve", "revoke", "drop"))
+    p.add_argument("name", nargs="?")
+    p.add_argument("--yes", action="store_true", help="drop: really remove the document (trust is the member list)")
+    p.add_argument("--json", action="store_true")
+    p = sp.add_parser("policy")
+    p.add_argument("op", nargs="?", default="show", choices=("show", "allow", "remove"))
+    p.add_argument("frm", nargs="?", metavar="FROM")
+    p.add_argument("to", nargs="?", metavar="TO")
+    p.add_argument("--json", action="store_true")
+    p = sp.add_parser("leave")
+    p.add_argument("--force", action="store_true", help="tear down even if no anchor answered")
+    p = sp.add_parser("lifetime")
+    p.add_argument("--ttl", help="not seen by any anchor this long - expired (s/m/h/d, off)")
+    p.add_argument("--ghost", help="never seen this long after admission - a ghost (s/m/h/d, off)")
+    p.add_argument("--move", help="an address move lets the former address in this long (s/m/h/d)")
+    sp.add_parser("expire")
+    p = sp.add_parser("limits")
+    p.add_argument("--prefix-len", type=int)
+    p = sp.add_parser("row")
+    p.add_argument("--full", action="store_true")
+    p = sp.add_parser("rekey")
+    p.add_argument("--drain-s", type=int, help="the longest wait for Babel to move routes off a drained link (20)")
+    p.add_argument("--settle-s", type=int, help="site: pause after a switched link before the next one (8)")
+    p.add_argument("--wait-s", type=int, help="anchor: the longest wait for the sites to take the new key (120)")
+    p.add_argument("--json", action="store_true")
+    p = sp.add_parser("version")
+    p.add_argument("--check", action="store_true", help="exit 1 unless this build talks to every member known here")
+    p.add_argument("--json", action="store_true")
+    p = sp.add_parser("drain")
+    p.add_argument("op", nargs="?", default="on", choices=("on", "off"))
+    p.add_argument("--ttl", type=int, default=ark.MAINT_TTL, help="the drain lifts by itself after this, s (600)")
+    p.add_argument("--wait-s", type=int, help="timeout per phase for site reports and route withdrawal (90)")
+    p.add_argument("--json", action="store_true")
+    p = sp.add_parser("backup")
+    p.add_argument("file", nargs="?", metavar="FILE", help="the archive (never over an existing file); - stdout")
+    p = sp.add_parser("restore")
+    p.add_argument("file", metavar="FILE", help="the archive of anchormesh backup; - stdin")
+    p.add_argument("--force", action="store_true", help="a state is here: keep it aside and restore")
+    p.add_argument("--check", action="store_true", help="only check the archive")
+    p = sp.add_parser("uninstall")
+    p.add_argument("--force", action="store_true", help="remove even if no anchor answered the leave")
+    p.add_argument("--keep-state", action="store_true", help="keep the state set aside by leave (no keys)")
+    p.add_argument("--keep-product", action="store_true", help="keep the product directory and the commands")
+    p.add_argument("--purge-deps", action="store_true", help="OpenWrt package: remove its dependencies too (kept by default)")
+    p = sp.add_parser("logs")
+    p.add_argument("-n", "--lines", type=int, default=100)
+    p.add_argument("-f", "--follow", action="store_true")
+    p.add_argument("--since", help="journalctl --since (systemd)")
+    p.add_argument("--show", action="store_true", help="print the command, do not run it")
+    p = sp.add_parser("cluster-key")
+    p.add_argument("op", nargs="?", default="show", choices=("show", "prepare", "rotate"))
+    p.add_argument("--ticket")
+    p.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if a.cmd == "cluster-key" and a.ticket is not None and a.op != "rotate":
+        ap.error("--ticket requires cluster-key rotate")
+    if a.cmd == "join" and a.endpoint and not a.join:
+        a.join = f"{a.endpoint.rsplit(':', 1)[0]}:{aj.JOIN_PORT}"
+    ac.setup_locale(ac.load_site(None))
+    st = aj.State(a.state)
+    try:
+        return {"init": cmd_init, "token": cmd_token, "join": cmd_join, "serve": cmd_serve, "sync": cmd_sync, "agent": cmd_agent,
+                "status": cmd_status, "row": cmd_row, "up": cmd_up, "confirm": cmd_confirm, "verify": cmd_verify,
+                "render": cmd_render, "site": cmd_site, "wss": cmd_wss, "flow": cmd_flow,
+                "remove": cmd_remove, "member": cmd_member, "leave": cmd_leave, "lifetime": cmd_lifetime, "limits": cmd_limits,
+                "expire": cmd_expire, "policy": cmd_policy, "anchor-set": cmd_anchor_set,
+                "rekey": cmd_rekey, "cluster-key": cmd_cluster_key, "version": cmd_version,
+                "drain": cmd_drain, "backup": cmd_backup, "restore": cmd_restore, "uninstall": cmd_uninstall,
+                "logs": cmd_logs}[a.cmd](a, st)
+    except aj.JoinError as e:
+        print(T("join.cli.error", code=e.code, err=e), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

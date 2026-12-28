@@ -1,0 +1,34 @@
+{
+ "_comment": "Example anchor row (synthetic): one carrier peer, Babel observing, a revtun receiver key, the pulse board installed by its own installer, two plugins shipped with the core. Secrets are `secret:<file>` references inside the node secrets directory.",
+ "name": "anchor-a",
+ "host": "anchor-a.example.net",
+ "ssh": "root@anchor-a.example.net",
+ "public_ipv4": "93.184.216.34",
+ "uplink": "eth0",
+ "roles": ["anchor"],
+ "plugins": ["sni-split", "host-roles"],
+ "watchdog": {"device": "softdog"},
+ "firewall": {"ssh_port": 22, "rollback_s": 300},
+ "host_roles": [
+  {"name": "vpn", "about": "a WireGuard endpoint that lived on the host before the core",
+   "input": [{"proto": "udp", "port": 51830}, {"iif": "wg-vpn"}],
+   "forward": [{"iif": "wg-vpn", "oif": "eth0"}, {"iif": "eth0", "oif": "wg-vpn", "established": true}]}
+ ],
+ "tls": {"mode": "self-signed", "name": "anchor-a.example.net"},
+ "door": {"sni_split": {"door_listen": "127.0.0.1:8445", "backend": "127.0.0.1:8446", "names": ["*.apps.example.net"]}},
+ "carrier": {
+  "wg_if": "wg0", "address": "10.100.0.1/24", "address6": "fe80::1/64", "listen_port": 51820,
+  "wss_listen": "127.0.0.1:8443", "path": "secret:carrier-wss-path", "private_key": "secret:wg0.key",
+  "babel": {"mode": "observe", "announce": ["10.100.0.1/32"]},
+  "peers": [{"name": "site-a", "public_key": "Le6UyYhz/OLJotRhxGc1+O10NoQykgoczblaETd4cwE=",
+             "allowed_ips": ["10.100.0.2/32", "fe80::2/128", "ff02::1:6/128"], "keepalive": 25}],
+  "probe": {"public_key": "Le6UyYhz/OLJotRhxGc1+O10NoQykgoczblaETd4cwE=", "address": "10.100.0.254/32",
+            "private_key": "secret:probe.key"}
+ },
+ "revtun": {"user": "revtun", "keys": [{"name": "site-a", "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINQM9EbuBTbygrPtVEmRTAUwUUMDmRpFUr23We3npm7t site-a", "listen": [2250], "private_key": "secret:revtun-probe"}]},
+ "board": {"port": 8447, "managed_by": "board installer", "writer_token": "secret:board-writer.token", "read_token": "secret:board-read.token"},
+ "gatus": {"listen": "127.0.0.1:8480", "push_token": "secret:gatus-push.token"},
+ "eye": {"interval_s": 60, "anchors": [{"name": "anchor-b", "host": "anchor-b.example.net", "port": 443}]},
+ "isolation": {"netns": "plugin", "veth_cidr": "10.201.0.0/30", "deny_extra": ["10.100.0.0/24"],
+               "test_targets": [{"addr": "10.100.0.2:22", "name": "site-a over the carrier"}]}
+}

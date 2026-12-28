@@ -1,0 +1,10 @@
+[Unit]
+Description=anchor-core: eye every @EYE_S@ s
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=@EYE_S@
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

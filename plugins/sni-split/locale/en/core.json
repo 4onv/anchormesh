@@ -1,0 +1,18 @@
+{
+ "sni_split.err.door_obj": "door: an object, only the sni_split field for now",
+ "sni_split.err.obj": "door.sni_split: an object {door_listen, backend, [names], [backend_proxy_protocol]}",
+ "sni_split.err.field": "door.sni_split: field {field} is outside the schema ({keys})",
+ "sni_split.who.door": "http door behind the SNI split",
+ "sni_split.who.backend": "SNI split backend",
+ "sni_split.err.local": "door.sni_split.{key}: only 127.0.0.1:<port 1024-65535> (the only public port is :443 of the split)",
+ "sni_split.err.same_port": "door.sni_split: door_listen and backend are the same port",
+ "sni_split.err.names": "door.sni_split.names: a list of DNS names (extra door names; \"*.zone\" is one label in the zone)",
+ "sni_split.err.bpp": "door.sni_split.backend_proxy_protocol: true/false",
+ "sni_split.err.no_listen": "nginx-anchor.conf: the listen 443 block is not found, door.sni_split cannot be applied",
+ "sni_split.stream.head": "# anchor-core: :443 of anchor {node} split by SNI (door.sni_split) - rendered by provision-anchor, do not edit.",
+ "sni_split.stream.what": "# Door names and empty SNI -> http door (TLS, carrier WSS); everything else -> backend.",
+ "sni_split.stream.needs": "# Needs libnginx-mod-stream (50-mod-stream.conf loads the module before this file). Rollback: anchor-core README.",
+ "sni_split.stream.pp": "# PROXY protocol: the door (and the backend with backend_proxy_protocol) sees the real client address",
+ "sni_split.stream.backend_nopp": "# backend without PROXY protocol: an internal hop strips the header (the backend sees 127.0.0.1)",
+ "sni_split.http.listen": "# door.sni_split: public :443 is held by nginx stream (SNI split), door names come here"
+}

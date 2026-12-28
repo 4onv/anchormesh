@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# join-service remove: stop and drop the unit; the user and the state directory (the cluster membership) stay.
+systemctl disable --now anchormesh-serve.service >/dev/null 2>&1 || true
+rm -f "${ANCHOR_ROOT:-}/etc/systemd/system/anchormesh-serve.service"
+rm -f "${ANCHOR_ROOT:-}/var/lib/anchor-core/join-service.code"
+systemctl daemon-reload 2>/dev/null || true

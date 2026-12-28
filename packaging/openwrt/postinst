@@ -1,0 +1,11 @@
+#!/bin/sh
+# anchormesh: enable the site agent service (in an image build the boot link goes into the image). A site that has
+# joined already (upgrade of the package) gets its agent restarted with the new code.
+R="${IPKG_INSTROOT:-}"
+if [ -n "$R" ]; then
+	mkdir -p "$R/etc/rc.d" && ln -sf ../init.d/anchormesh-agent "$R/etc/rc.d/S95anchormesh-agent"
+	exit 0
+fi
+/etc/init.d/anchormesh-agent enable
+[ -f /etc/anchormesh/cluster.json ] && /etc/init.d/anchormesh-agent restart
+exit 0

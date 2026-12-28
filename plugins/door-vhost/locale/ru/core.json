@@ -1,0 +1,7 @@
+{
+ "door_vhost.err.obj": "door_vhost: объект {listen_params}",
+ "door_vhost.err.params": "door_vhost.listen_params {v!r}: параметры listen nginx с ssl, без default_server",
+ "door_vhost.err.sni_split": "door-vhost и sni-split оба владеют listen двери — нужен один",
+ "door_vhost.err.no_listen": "door-vhost: в шаблоне двери нет listen :443 по умолчанию (шаблон изменился?)",
+ "door_vhost.http.listen": "# door-vhost: дверь — один из vhost-ов nginx хоста на :443 (без default_server, listen как у vhost-ов хоста)"
+}

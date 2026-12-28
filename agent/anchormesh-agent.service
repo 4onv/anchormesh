@@ -1,0 +1,13 @@
+[Unit]
+Description=anchormesh site agent (carrier to the anchors, health reports)
+Documentation=file:///usr/lib/anchormesh/CONTRACT.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/anchormesh agent --interval 30
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

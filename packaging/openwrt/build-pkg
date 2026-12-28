@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""build-pkg — the OpenWrt package of the anchormesh site agent.
+
+    packaging/openwrt/build-pkg [--format apk|ipk|both] [--out DIR] [--release N] [--apk-tool auto|local|docker]
+
+Formats: .apk for OpenWrt 25.12 and later (apk-tools 3, built with `apk mkpkg` — the local apk if it has mkpkg,
+otherwise in a container `alpine:3.23` through docker), .ipk for OpenWrt 24.10 and earlier (opkg; built here, only
+the standard library). The package is architecture independent (noarch / all): Python and POSIX sh.
+
+Contents — the files of `agent/install.sh --platform openwrt` staged into a root: the product in /usr/lib/anchormesh
+(bin, lib, locale, the probe tool node/anchor-flow, the agent start script), /usr/bin/anchormesh and
+/usr/bin/anchor-flow, the procd service /etc/init.d/anchormesh-agent and the sysupgrade keep list
+/lib/upgrade/keep.d/anchormesh. Depends — agent/openwrt-deps. postinst enables the service (a joined site gets its
+agent restarted), prerm on removal stops and disables it; the state /etc/anchormesh is never removed by the package.
+
+Unsigned: install with `apk add --allow-untrusted anchormesh-<v>.apk` or `opkg install anchormesh_<v>_all.ipk`.
+"""
+import argparse
+import gzip
+import hashlib
+import io
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+NAME = "anchormesh"
+ABOUT = "Anchormesh site agent: WireGuard carrier to the anchors, Babel, site filter, health reports"
+APK_IMAGE = "alpine:3.23"
+
+
+def version():
+    s = open(os.path.join(ROOT, "lib", "anchor_version.py"), encoding="utf-8").read()
+    return re.search(r'^VERSION = "([^"]+)"', s, re.M).group(1)
+
+
+def deps():
+    with open(os.path.join(ROOT, "agent", "openwrt-deps"), encoding="utf-8") as f:
+        return [x.split("#")[0].strip() for x in f if x.split("#")[0].strip()]
+
+
+def stage(dest):
+    p = subprocess.run(["sh", os.path.join(ROOT, "agent", "install.sh"), "--root", dest, "--platform", "openwrt"],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        sys.exit(f"build-pkg: install.sh --root failed: {p.stderr or p.stdout}")
+    files = []
+    for d, dirs, fs in os.walk(dest):
+        dirs.sort()
+        for f in sorted(fs):
+            files.append("/" + os.path.relpath(os.path.join(d, f), dest))
+    return sorted(files)
+
+
+def tar_dir(root, names=None, mtime=None):
+    """gzip'd tar of root (owner root:root, deterministic order), entries ./<path>."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as t:
+        def add(path, arc):
+            ti = t.gettarinfo(path, arc)
+            ti.uid = ti.gid = 0
+            ti.uname = ti.gname = "root"
+            if mtime is not None:
+                ti.mtime = mtime
+            if ti.isreg():
+                with open(path, "rb") as fh:
+                    t.addfile(ti, fh)
+            else:
+                t.addfile(ti)
+        for d, dirs, fs in os.walk(root):
+            dirs.sort()
+            rel = os.path.relpath(d, root)
+            if names is None:
+                add(d, "." if rel == "." else "./" + rel)
+            for f in sorted(fs):
+                if names is None or f in names:
+                    add(os.path.join(d, f), "./" + os.path.normpath(os.path.join(rel, f)))
+    raw = buf.getvalue()
+    out = io.BytesIO()
+    with gzip.GzipFile(fileobj=out, mode="wb", mtime=mtime or 0) as g:
+        g.write(raw)
+    return out.getvalue()
+
+
+def build_ipk(data, out, ver):
+    """opkg package: a gzip'd tar of ./debian-binary, ./data.tar.gz, ./control.tar.gz (as OpenWrt ipkg-build)."""
+    mt = int(os.environ.get("SOURCE_DATE_EPOCH", time.time()))
+    size = sum(os.lstat(os.path.join(d, f)).st_size for d, _, fs in os.walk(data) for f in fs)
+    with tempfile.TemporaryDirectory() as c:
+        with open(os.path.join(c, "control"), "w", encoding="utf-8") as f:
+            f.write(f"Package: {NAME}\nVersion: {ver}\nDepends: {', '.join(deps())}\nSource: anchormesh\n"
+                    f"License: Apache-2.0\nSection: net\nArchitecture: all\nInstalled-Size: {size}\n"
+                    f"Description: {ABOUT}\n")
+        for s in ("postinst", "prerm"):
+            shutil.copy(os.path.join(HERE, s), os.path.join(c, s))
+            os.chmod(os.path.join(c, s), 0o755)
+        ctrl = tar_dir(c, mtime=mt)
+    dat = tar_dir(data, mtime=mt)
+    with tempfile.TemporaryDirectory() as o:
+        for n, b in (("debian-binary", b"2.0\n"), ("data.tar.gz", dat), ("control.tar.gz", ctrl)):
+            with open(os.path.join(o, n), "wb") as f:
+                f.write(b)
+        pkg = tar_dir(o, names={"debian-binary", "data.tar.gz", "control.tar.gz"}, mtime=mt)
+    path = os.path.join(out, f"{NAME}_{ver}_all.ipk")
+    with open(path, "wb") as f:
+        f.write(pkg)
+    return path
+
+
+def docker():
+    for d in (["docker"], ["sudo", "-n", "docker"]):
+        if shutil.which(d[-1]) and subprocess.run(d + ["info"], capture_output=True).returncode == 0:
+            return d
+    return None
+
+
+def build_apk(data, out, ver, tool):
+    """apk-tools 3 package (`apk mkpkg`): info, scripts post-install/post-upgrade/pre-deinstall, files owned by root."""
+    # OpenWrt keeps the file list of a package in /lib/apk/packages/<name>.list (sysupgrade -o reads it)
+    lst = os.path.join(data, "lib", "apk", "packages")
+    os.makedirs(lst, exist_ok=True)
+    with open(os.path.join(lst, f"{NAME}.list"), "w", encoding="utf-8") as f:
+        f.write("".join(p + "\n" for p in stage_files(data) if not p.startswith("/lib/apk/packages/")))
+    info = {"name": NAME, "version": ver, "description": ABOUT, "arch": "noarch", "license": "Apache-2.0",
+            "origin": NAME, "depends": " ".join(deps())}
+    argv = ["apk", "mkpkg"] + [x for k, v in info.items() for x in ("--info", f"{k}:{v}")]
+    argv += ["--script", "post-install:/s/postinst", "--script", "post-upgrade:/s/postinst",
+             "--script", "pre-deinstall:/s/prerm", "--files", "/d", "--output", f"/o/{NAME}-{ver}.apk"]
+    local = tool in ("auto", "local") and shutil.which("apk") and \
+        subprocess.run(["apk", "mkpkg", "--help"], capture_output=True).returncode == 0
+    with tempfile.TemporaryDirectory() as w:
+        shutil.copytree(data, os.path.join(w, "d"), symlinks=True)
+        os.makedirs(os.path.join(w, "s"))
+        os.makedirs(os.path.join(w, "o"))
+        for s in ("postinst", "prerm"):
+            shutil.copy(os.path.join(HERE, s), os.path.join(w, "s", s))
+        epoch = os.environ.get("SOURCE_DATE_EPOCH")
+        if epoch is not None:
+            times = (int(epoch), int(epoch))
+            # apk mkpkg stores the timestamp of each file, including symbolic links.
+            for root, _, names in os.walk(w):
+                os.utime(root, times)
+                for name in names:
+                    os.utime(os.path.join(root, name), times, follow_symlinks=False)
+        if local:
+            a = [x.replace("/s/", f"{w}/s/").replace("/d", f"{w}/d") if x.startswith(("/s/", "/d")) else x for x in argv]
+            a = [x.replace("/o/", f"{w}/o/") for x in a]
+            p = subprocess.run(a, capture_output=True, text=True)
+        else:
+            if tool == "local":
+                sys.exit("build-pkg: no local `apk mkpkg` (apk-tools 3)")
+            d = docker()
+            if d is None:
+                sys.exit("build-pkg: no `apk mkpkg` here and no docker for the image " + APK_IMAGE)
+            os.chmod(w, 0o755)
+            sh = ("cp -a /w/d /d && cp -a /w/s /s && mkdir -p /o && chown -R 0:0 /d /s && " + " ".join(
+                  "'" + x.replace("'", "'\\''") + "'" for x in argv) + f" && cp /o/{NAME}-{ver}.apk /w/o/ && chmod a+r /w/o/*")
+            p = subprocess.run(d + ["run", "--rm", "-v", f"{w}:/w", APK_IMAGE, "sh", "-c", sh],
+                               capture_output=True, text=True)
+        if p.returncode != 0:
+            sys.exit(f"build-pkg: apk mkpkg failed: {p.stderr or p.stdout}")
+        path = os.path.join(out, f"{NAME}-{ver}.apk")
+        shutil.copy(os.path.join(w, "o", f"{NAME}-{ver}.apk"), path)
+    return path
+
+
+def stage_files(root):
+    return sorted("/" + os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="the OpenWrt package of the anchormesh site agent")
+    ap.add_argument("--format", choices=("apk", "ipk", "both"), default="both")
+    ap.add_argument("--out", default=os.path.join(ROOT, "dist"))
+    ap.add_argument("--release", type=int, default=1, help="package release (the -rN of the version)")
+    ap.add_argument("--apk-tool", choices=("auto", "local", "docker"), default="auto")
+    a = ap.parse_args()
+    ver = f"{version()}-r{a.release}"
+    os.makedirs(a.out, exist_ok=True)
+    built = []
+    with tempfile.TemporaryDirectory() as t:
+        data = os.path.join(t, "root")
+        files = stage(data)
+        for d, ds, fs in os.walk(data):   # root-owned modes: dirs 0755, files 0644 / 0755, nothing group-writable
+            os.chmod(d, 0o755)
+            for f in fs:
+                p = os.path.join(d, f)
+                if not os.path.islink(p):
+                    os.chmod(p, 0o755 if os.stat(p).st_mode & 0o100 else 0o644)
+        if a.format in ("ipk", "both"):
+            built.append(build_ipk(data, a.out, ver))
+        if a.format in ("apk", "both"):
+            built.append(build_apk(data, a.out, ver, a.apk_tool))
+    for b in built:
+        print(f"{b}  {os.path.getsize(b)} bytes  sha256 {hashlib.sha256(open(b, 'rb').read()).hexdigest()}")
+    print(f"files: {len(files)}; depends: {' '.join(deps())}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

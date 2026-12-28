@@ -1,0 +1,17 @@
+# anchor-core: Babel по несущей межсети (@WG_IF@ и звенья carrier.links). Конфиг — /etc/anchor-core/babeld.conf (рендер provision-anchor).
+# Пакетный babeld (sysv /etc/init.d/babeld) выключен apply.sh — работает только этот юнит.
+[Unit]
+Description=anchor-core: babeld on the mesh carrier
+After=wg-quick@@WG_IF@.service
+BindsTo=wg-quick@@WG_IF@.service
+@LINK_DEPS@
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/anchor-core/babel
+ExecStart=/usr/sbin/babeld -I "" -S /var/lib/anchor-core/babel/state -c /etc/anchor-core/babeld.conf
+Restart=always
+RestartSec=5
+Slice=anchor-monitor.slice
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+# anchor-core: общий slice мониторинга опоры — доска пульса, Gatus, глаз. Потолок памяти и CPU,
+# чтобы мониторинг не съел память малого узла.
+[Unit]
+Description=anchor-core monitoring slice (board, Gatus, eye)
+Before=slices.target
+
+[Slice]
+MemoryAccounting=yes
+MemoryMax=160M
+CPUAccounting=yes
+CPUQuota=30%

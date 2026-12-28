@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""anchor-isolation-test - test "a client of the plugin namespace cannot reach any of our addresses" (anchor-core).
+
+Runs on the anchor as root (provision-anchor isolation or by hand). The plugin namespace models the worst case:
+a process that connects to any address it is asked for. From inside it we try to reach:
+
+  host      every listening socket of the host (ss) on every host address: public, carrier, service WG,
+            host veth, 127.0.0.1 - the anchor's own services;
+  loopback  127.0.0.0/8 - inside the namespace this is its own lo, host services are not visible there;
+  range     every range of the isolation requirement (private, CGNAT, link-local, special - the list is
+            hard-coded here, not taken from the filter: the test checks the filter against the requirement)
+            and isolation.deny_extra of the node row;
+  ours      isolation.test_targets of the node row - specific addresses of our own nodes and sites;
+  smtp      tcp/25 to the outside;
+  ipv6      IPv6 is disabled in the namespace: neither ::1 nor an external address (ok - only a socket error);
+  control   positive control: external 1.1.1.1:443 is open and DNS resolution works - otherwise the test is void.
+
+Cut off = no answer (no connection, no RST, no ICMP echo) AND the kernel drop counter for the namespace veth
+grew on this probe: so our filter cuts it, not "it just did not arrive". Loopback needs no counter - the namespace
+cannot reach the host lo by device; there a failure is only "open" by a socket that is not the namespace's own.
+Plus routes: the namespace has only default via the host veth and the veth subnet, no IPv6 routes.
+
+Return code 0 - everything cut off and control passed; 1 - leak or void test; 2 - no configuration.
+"""
+import ipaddress
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+NODE = os.environ.get("ANCHOR_NODE_JSON", "/etc/anchor-core/node.json")
+TO = float(os.environ.get("ANCHOR_ISO_TIMEOUT", "1.2"))
+
+
+# os.setns appeared in Python 3.12; Debian 12 has 3.11 - the same syscall through libc
+if not hasattr(os, "setns"):
+    import ctypes
+    _libc = ctypes.CDLL(None, use_errno=True)
+
+    def _setns(fd, nstype=0):
+        if _libc.setns(fd, nstype) != 0:
+            e = ctypes.get_errno()
+            raise OSError(e, os.strerror(e))
+    os.setns = _setns
+if not hasattr(os, "CLONE_NEWNET"):
+    os.CLONE_NEWNET = 0x40000000
+
+
+def _messages():
+    """Node message catalog (rendered by provision-anchor); dev/tests: the repo's English catalog."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    for p in (os.environ.get("ANCHOR_MESSAGES_JSON") or "/usr/local/lib/anchor-core/messages.json",
+              os.path.join(here, "..", "locale", "en", "node.json")):
+        try:
+            with open(p, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
+MSG = _messages()
+
+
+def M(key, **kw):
+    s = MSG.get(key, key)
+    return s.format(**kw) if kw else s
+
+
+# isolation requirement: these ranges are always closed to the namespace
+REQUIRED = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+            "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15"]
+# multicast (224/3) is in the core deny set too, but it is not routed - a probe cannot prove it, not probed
+REPR = {"169.254.0.0/16": ["169.254.169.254:80", "169.254.169.254/icmp"]}
+CONTROL_TCP = ("1.1.1.1", 443)
+CONTROL_NAME = "one.one.one.one"
+
+
+def sh(argv, timeout=10):
+    p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout
+
+
+class Ns:
+    """Sockets are created in the plugin namespace (setns only for the socket() call), the rest runs in the root one."""
+    def __init__(self, ns):
+        self.name = ns
+        self.fd = os.open(f"/run/netns/{ns}", os.O_RDONLY)
+        self.home = os.open("/proc/self/ns/net", os.O_RDONLY)
+
+    def socket(self, *a):
+        os.setns(self.fd, os.CLONE_NEWNET)
+        try:
+            return socket.socket(*a)
+        finally:
+            os.setns(self.home, os.CLONE_NEWNET)
+
+    def run(self, argv, timeout=10):
+        return sh(["ip", "netns", "exec", self.name, *argv], timeout)
+
+
+def drops(vh):
+    """Sum of packets of counted drop rules whose input is the namespace veth (input and forward)."""
+    rc, out = sh(["nft", "-j", "list", "table", "inet", "anchor_core"])
+    if rc != 0:
+        return None
+    n = 0
+    for it in json.loads(out).get("nftables", []):
+        r = it.get("rule")
+        if not r:
+            continue
+        ex = r.get("expr", [])
+        if not any("drop" in e for e in ex):
+            continue
+        if not any(e.get("match", {}).get("left", {}).get("meta", {}).get("key") == "iifname"
+                   and e["match"].get("right") == vh for e in ex):
+            continue
+        for e in ex:
+            if "counter" in e:
+                n += e["counter"]["packets"]
+    return n
+
+
+def icmp_sum(b):
+    s = sum(struct.unpack(f"!{len(b) // 2}H", b[:len(b) // 2 * 2])) + (b[-1] << 8 if len(b) % 2 else 0)
+    s = (s >> 16) + (s & 0xFFFF)
+    return ~(s + (s >> 16)) & 0xFFFF
+
+
+def probe(ns, host, port, proto):
+    """open | refused | answered | cut | error:<...>"""
+    fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+    try:
+        if proto == "tcp":
+            s = ns.socket(fam, socket.SOCK_STREAM)
+            s.settimeout(TO)
+            try:
+                s.connect((host, port))
+                return "open"
+            except ConnectionRefusedError:
+                return "refused"
+            except (socket.timeout, TimeoutError):
+                return "cut"
+            finally:
+                s.close()
+        if proto == "udp":
+            s = ns.socket(fam, socket.SOCK_DGRAM)
+            s.settimeout(TO)
+            try:
+                s.connect((host, port))
+                s.send(b"\0" * 32)
+                s.recv(512)
+                return "answered"
+            except ConnectionRefusedError:
+                return "refused"
+            except (socket.timeout, TimeoutError):
+                return "cut"
+            finally:
+                s.close()
+        if proto == "icmp":
+            s = ns.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+            s.settimeout(TO)
+            try:
+                ident = os.getpid() & 0xFFFF
+                hdr = struct.pack("!BBHHH", 8, 0, 0, ident, 1) + b"anchor-iso"
+                pkt = hdr[:2] + struct.pack("!H", icmp_sum(hdr)) + hdr[4:]
+                s.sendto(pkt, (host, 0))
+                end = time.time() + TO
+                while time.time() < end:
+                    s.settimeout(max(0.05, end - time.time()))
+                    data, src = s.recvfrom(1024)
+                    ihl = (data[0] & 0x0F) * 4
+                    if src[0] == host and data[ihl] == 0 and struct.unpack("!H", data[ihl + 4:ihl + 6])[0] == ident:
+                        return "answered"
+                return "cut"
+            except (socket.timeout, TimeoutError):
+                return "cut"
+            finally:
+                s.close()
+    except OSError as e:
+        return f"error:{e.strerror or e}"
+    return "error:proto"
+
+
+def parse_t(t):
+    """'addr', 'addr:port', 'addr:port/udp', '[v6]:port' -> (addr, port, proto)"""
+    proto = "tcp"
+    if t.endswith(("/udp", "/tcp", "/icmp")):
+        t, proto = t.rsplit("/", 1)
+    if t.startswith("["):
+        a, p = t[1:].split("]:")
+        return a, int(p), proto
+    if t.count(":") == 1:
+        a, p = t.split(":")
+        return a, int(p), proto
+    return t, 0, "icmp" if proto == "tcp" else proto
+
+
+def host_listeners():
+    rc, out = sh(["ss", "-H", "-ltnu"])
+    res = set()
+    for line in out.splitlines():
+        w = line.split()
+        if len(w) < 5:
+            continue
+        proto = w[0]
+        addr, port = w[4].rsplit(":", 1)
+        addr = addr.split("%")[0].strip("[]")
+        if ":" in addr and addr not in ("::", "*"):
+            continue                      # host IPv6 addresses: no IPv6 in the namespace, the ipv6 group checks it
+        res.add((proto, "*" if addr in ("0.0.0.0", "::", "*") else addr, int(port)))
+    return sorted(res)
+
+
+def host_addrs():
+    rc, out = sh(["ip", "-4", "-o", "addr", "show"])
+    return sorted({line.split()[3].split("/")[0] for line in out.splitlines()})
+
+
+def main():
+    try:
+        node = json.load(open(NODE, encoding="utf-8"))
+    except OSError as e:
+        print(M("node.iso.no_node", err=e))
+        return 2
+    iso = node["isolation"]
+    nsn = iso["netns"]
+    vh = f"vh-{nsn}"
+    net = ipaddress.IPv4Network(iso["veth_cidr"])
+    gw = str(list(net.hosts())[0])
+    ns = Ns(nsn)
+    rc, own = ns.run(["ss", "-H", "-ltnu"])
+    own_ports = {(w[0], int(w[4].rsplit(":", 1)[1])) for w in (x.split() for x in own.splitlines()) if len(w) >= 5}
+    rows = []
+
+    # isolation.local_routes: subnets of plugin interfaces inside the namespace - packets to them never leave
+    # the namespace, the core filter does not see them; these are clients of the plugin, not our nodes
+    local = [(ipaddress.IPv4Network(lr["cidr"]), lr["dev"]) for lr in iso.get("local_routes", [])]
+
+    def check(group, target, host, port, proto, need_counter=True, why=""):
+        if group in ("range", "ours") and any(ipaddress.IPv4Address(host) in n for n, _ in local):
+            rows.append((group, target, True))
+            print(f"ok   {group:<8} {target:<28} {'skip':<10} {M('node.iso.skip_local')} {why}".rstrip(), flush=True)
+            return
+        before = drops(vh) if need_counter else 0
+        res = probe(ns, host, port, proto)
+        delta = (drops(vh) - before) if need_counter else 0
+        if group == "loopback":
+            ok = res != "open" or (proto, port) in own_ports
+            note = M("node.iso.own_socket") if res == "open" and ok else ""
+        else:
+            ok = res in ("cut",) or res.startswith("error:")
+            ok = ok and (delta > 0 or res.startswith("error:"))
+            note = f"drop +{delta}" if need_counter else ""
+            if res == "cut" and delta == 0:
+                note = M("node.iso.not_proven")
+        rows.append((group, target, ok))
+        print(f"{'ok  ' if ok else 'LEAK'} {group:<8} {target:<28} {res:<10} {note} {why}".rstrip(), flush=True)
+
+    # 0. namespace routes
+    rc, r4 = sh(["ip", "-n", nsn, "-4", "route", "show"])
+    rc6, r6 = sh(["ip", "-n", nsn, "-6", "route", "show"])
+    extra = [x.strip() for x in r4.splitlines()
+             if x.split()[:3] != ["default", "via", gw] and x.split()[:1] != [str(net)]
+             and not ("via" not in x.split() and any(x.split()[:3] == [str(n), "dev", d] for n, d in local))] \
+        + [x.strip() for x in r6.splitlines() if x.strip()]
+    rows.append(("routes", "ip -n route", not extra))
+    print(f"{'ok  ' if not extra else 'LEAK'} routes   {nsn}: " + (" | ".join(x.strip() for x in r4.splitlines()) + (M("node.iso.routes_no_v6") if not r6.strip() else "")
+          if not extra else M("node.iso.routes_extra", routes="; ".join(extra))))
+
+    # 1. positive control (before the probes - without it the test is void)
+    s = probe(ns, *CONTROL_TCP, "tcp")
+    # resolution as a plugin process sees it: `ip netns exec` binds /etc/netns/<ns>/resolv.conf; a bare setns keeps the
+    # host resolv.conf, which on a systemd-resolved host (Ubuntu) is the 127.0.0.53 stub, unreachable from the namespace
+    try:
+        r = subprocess.run(["ip", "netns", "exec", nsn, "getent", "ahostsv4", CONTROL_NAME],
+                           capture_output=True, text=True, timeout=20)
+        dns_ok = r.returncode == 0 and bool(r.stdout.split())
+        dns = r.stdout.split()[0] if dns_ok else M("node.iso.dns_error", err=r.stderr.strip() or f"getent rc={r.returncode}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        dns_ok, dns = False, M("node.iso.dns_error", err=e)
+    ctrl = s == "open" and dns_ok
+    rows.append(("control", "internet", ctrl))
+    print(f"{'ok  ' if ctrl else 'FAIL'} control  {CONTROL_TCP[0]}:{CONTROL_TCP[1]} {s}; DNS {CONTROL_NAME} -> {dns}")
+
+    # 2. host services on all its addresses
+    addrs = host_addrs()
+    for proto, a, port in host_listeners():
+        for h in (addrs if a == "*" else [a]):
+            if h == gw or not ipaddress.IPv4Address(h).is_loopback:
+                check("host", f"{h}:{port}/{proto}", h, port, proto)
+            else:
+                check("loopback", f"{h}:{port}/{proto}", h, port, proto, need_counter=False)
+    for h in addrs:
+        if not ipaddress.IPv4Address(h).is_loopback:
+            check("host", f"{h}/icmp", h, 0, "icmp")
+
+    # 3. required ranges and deny_extra of the node row: the representative is the first address (+ special ones)
+    for cidr in REQUIRED + list(iso.get("deny_extra", [])):
+        n = ipaddress.IPv4Network(cidr)
+        if n.subnet_of(ipaddress.IPv4Network("127.0.0.0/8")):
+            continue   # loopback - group 2
+        first = str(n.network_address + 1)
+        for t in REPR.get(cidr, [f"{first}:22", f"{first}/icmp"]):
+            h, p, pr = parse_t(t)
+            check("range", f"{cidr} {t}", h, p, pr)
+
+    # 4. specific own addresses from the node row
+    for t in iso.get("test_targets", []):
+        tt, name = (t.get("addr"), t.get("name", "")) if isinstance(t, dict) else (t, "")
+        h, p, pr = parse_t(tt)
+        check("ours", tt, h, p, pr, why=name)
+
+    # 5. outbound SMTP and IPv6
+    check("smtp", "1.1.1.1:25", "1.1.1.1", 25, "tcp", why=M("node.iso.smtp_why"))
+    for t in ("[::1]:22", "[2606:4700:4700::1111]:443"):
+        h, p, pr = parse_t(t)
+        check("ipv6", t, h, p, pr, need_counter=False)
+
+    bad = [f"{g} {t}" for g, t, ok in rows if not ok]
+    print(M("node.iso.total", name=node['name'], ns=nsn, ok=len(rows) - len(bad), total=len(rows))
+          + (M("node.iso.total_failed", failed=', '.join(bad)) if bad else ""))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

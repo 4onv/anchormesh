@@ -1,0 +1,17 @@
+# anchor-core: load softdog explicitly. Ubuntu deny-lists every watchdog driver (/lib/modprobe.d/blacklist_linux_*.conf)
+# and systemd-modules-load honours the deny-list, so /etc/modules-load.d/softdog.conf alone leaves no /dev/watchdog0
+# after a reboot. modprobe by name ignores the deny-list; PID 1 (RuntimeWatchdogSec) picks the device up by itself.
+[Unit]
+Description=anchor-core: software watchdog softdog for RuntimeWatchdogSec
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=sysinit.target
+ConditionPathExists=!/dev/watchdog0
+
+[Service]
+Type=oneshot
+ExecStart=/sbin/modprobe softdog
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

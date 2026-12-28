@@ -1,0 +1,6 @@
+{
+ "name": "host-roles",
+ "namespace": "host_roles",
+ "about": "Lets the core firewall (policy drop) pass services that already live on the host besides the core: per role - input ports/interfaces and forward interface pairs. Core ports, the isolation veth and carrier interfaces stay closed to roles.",
+ "render": "render.py"
+}

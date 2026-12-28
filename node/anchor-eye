@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""anchor-eye - the anchor's eye: one run of the checks of all core planes and of plugin fragments.
+
+    anchor-eye run [--json]      run: results -> /var/lib/anchor-core/eye/, Gatus (external), beat to the board
+    anchor-eye once [--json]     the same without writing and sending (for provision-anchor verify)
+
+Config: /etc/anchor-core/eye.json (rendered by provision-anchor from the node row) and fragments
+/etc/anchor-core/eye.d/*.json (put there by plugin hooks: {"checks": [...]}). Check kinds:
+
+  wg           iface, port          the interface exists and listens on the port
+  systemd      unit                 the unit is active
+  tcp_banner   host, port, prefix   TCP connect and the first line starts with prefix (SSH-)
+  http         url, expect, [host], [token_file], [insecure]   HTTP(S) answer with a code from expect
+  tls          host, port, [sni]    the TLS handshake completed
+  dns_a        dns, want            A record via DoH (1.1.1.1, dns.google) == want
+  watchdog     -                    /dev/watchdog0 active, RuntimeWatchdogUSec != 0, panic 10/oops 1
+  netns_routes ns, gw, cidr[, local] the namespace has only the default route via gw, the veth subnet and
+                                    connected subnets local[] ({cidr, dev} - plugin interfaces)
+  netns_deny   ns, targets[]        no host:port target is reachable from the namespace (timeout or
+                                    "no route"; RST = reachable = failure)
+  cmd          argv                 return code 0 (for plugins)
+
+Return code 0 - all checks ok, 1 - there are failures, 2 - config error.
+"""
+import glob
+import json
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+CONF = os.environ.get("ANCHOR_EYE_CONF", "/etc/anchor-core/eye.json")
+FRAG = os.environ.get("ANCHOR_EYE_D", "/etc/anchor-core/eye.d")
+STATE = os.environ.get("ANCHOR_EYE_STATE", "/var/lib/anchor-core/eye")
+
+
+def _messages():
+    """Node message catalog (rendered by provision-anchor); dev/tests: the repo's English catalog."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    for p in (os.environ.get("ANCHOR_MESSAGES_JSON") or "/usr/local/lib/anchor-core/messages.json",
+              os.path.join(here, "..", "locale", "en", "node.json")):
+        try:
+            with open(p, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
+MSG = _messages()
+
+
+def M(key, **kw):
+    s = MSG.get(key, key)
+    return s.format(**kw) if kw else s
+
+
+def gatus_key(group, name):
+    """Gatus endpoint key: group_name, characters ' /_,.#+&' -> '-', lower case."""
+    def s(x):
+        x = x.lower()
+        for c in " /_,.#+&":
+            x = x.replace(c, "-")
+        return x
+    return f"{s(group)}_{s(name)}"
+
+
+def sh(argv, timeout=20):
+    p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def c_wg(c):
+    rc, out = sh(["wg", "show", c["iface"], "listen-port"])
+    if rc != 0:
+        return False, M("node.eye.wg_no_iface", iface=c['iface'])
+    if str(c.get("port", "")) and out.strip() != str(c["port"]):
+        return False, M("node.eye.wg_port", iface=c['iface'], got=out.strip(), want=c['port'])
+    rc, peers = sh(["wg", "show", c["iface"], "peers"])
+    return True, M("node.eye.wg_ok", iface=c['iface'], port=out.strip(), peers=len(peers.split()))
+
+
+def c_systemd(c):
+    rc, out = sh(["systemctl", "is-active", c["unit"]])
+    return out.strip() == "active", f"{c['unit']} {out.strip()}"
+
+
+def c_tcp_banner(c):
+    last = ""
+    for _ in range(int(c.get("tries", 3))):
+        try:
+            with socket.create_connection((c["host"], int(c["port"])), timeout=8) as s:
+                s.settimeout(10)
+                line = s.makefile("rb").readline(256).decode("latin-1").strip()
+            if line.startswith(c.get("prefix", "")):
+                return True, line[:60]
+            last = M("node.eye.tcp_answer", line=repr(line[:40]))
+        except OSError as e:
+            last = str(e)
+        time.sleep(2)
+    return False, f"{c['host']}:{c['port']}: {last}"
+
+
+def c_http(c):
+    ctx = ssl.create_default_context()
+    if c.get("insecure"):
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    hdr = {}
+    if c.get("host"):
+        hdr["Host"] = c["host"]
+    if c.get("token_file"):
+        hdr["Authorization"] = "Bearer " + read(c["token_file"])
+    for k, v in (c.get("headers") or {}).items():
+        hdr[k] = v
+    req = urllib.request.Request(c["url"], headers=hdr, method=c.get("method", "GET"))
+    expect = [int(x) for x in c.get("expect", [200])]
+    last = ""
+    for _ in range(int(c.get("tries", 2))):
+        try:
+            with urllib.request.urlopen(req, timeout=10, context=ctx) as r:
+                code, body = r.status, r.read(262144)  # the board grows with the number of beats: 4096 bytes cut off "board" at the end
+        except urllib.error.HTTPError as e:
+            code, body = e.code, b""
+        except OSError as e:
+            last = str(e)
+            time.sleep(2)
+            continue
+        if code in expect:
+            want = c.get("body_has")
+            if want and want.encode() not in body:
+                return False, M("node.eye.http_no_body", code=code, want=repr(want))
+            return True, f"HTTP {code}"
+        last = M("node.eye.http_code", code=code, expect=expect)
+    return False, last
+
+
+def c_tls(c):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    last = ""
+    for _ in range(int(c.get("tries", 3))):
+        try:
+            with socket.create_connection((c["host"], int(c["port"])), timeout=8) as raw:
+                with ctx.wrap_socket(raw, server_hostname=c.get("sni") or None) as s:
+                    return True, f"{s.version()} {s.cipher()[0]}"
+        except OSError as e:
+            last = str(e)
+        time.sleep(2)
+    return False, f"{c['host']}:{c['port']}: {last}"
+
+
+def doh(name):
+    for url in (f"https://1.1.1.1/dns-query?name={name}&type=A", f"https://dns.google/resolve?name={name}&type=A"):
+        try:
+            req = urllib.request.Request(url, headers={"accept": "application/dns-json"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                d = json.load(r)
+            return sorted(a["data"] for a in d.get("Answer", []) if a.get("type") == 1)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def c_dns_a(c):
+    name = c.get("dns", c["name"])
+    got = doh(name)
+    if got is None:
+        return False, M("node.eye.doh_no_answer")
+    return got == [c["want"]], M("node.eye.dns_a", name=name, got=','.join(got) or M("node.eye.dns_none"), want=c['want'])
+
+
+def c_watchdog(c):
+    d = "/sys/class/watchdog/watchdog0"
+    try:
+        state = read(f"{d}/state")
+        ident = read(f"{d}/identity")
+    except OSError:
+        return False, M("node.eye.no_watchdog")
+    rc, rt = sh(["systemctl", "show", "-p", "RuntimeWatchdogUSec", "--value"])
+    panic, oops = read("/proc/sys/kernel/panic"), read("/proc/sys/kernel/panic_on_oops")
+    ok = state == "active" and rt.strip() not in ("0", "infinity", "") and panic != "0" and oops == "1"
+    return ok, f"{ident} {state}, runtime {rt.strip()}, panic {panic}/{oops}"
+
+
+def c_netns_routes(c):
+    rc, out = sh(["ip", "-n", c["ns"], "-4", "route", "show"])
+    if rc != 0:
+        return False, M("node.eye.no_netns", ns=c['ns'])
+    bad = []
+    for line in out.splitlines():
+        w = line.split()
+        if w[:3] == ["default", "via", c["gw"]]:
+            continue
+        if w and w[0] == c["cidr"]:
+            continue
+        # isolation.local_routes: connected subnet of a plugin interface inside the namespace (no via)
+        if w and "via" not in w and any(w[0] == lr["cidr"] and w[1:3] == ["dev", lr["dev"]] for lr in c.get("local", [])):
+            continue
+        bad.append(line.strip())
+    rc6, out6 = sh(["ip", "-n", c["ns"], "-6", "route", "show"])
+    bad += [x.strip() for x in out6.splitlines() if x.strip()]
+    if bad:
+        return False, M("node.eye.netns_extra", routes="; ".join(bad)[:150])
+    return True, M("node.eye.netns_ok", gw=c['gw'], cidr=c['cidr'])
+
+
+PROBE = r"""
+import socket, sys, errno
+host, port = sys.argv[1], int(sys.argv[2])
+s = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(3)
+try:
+    s.connect((host, port)); print("open")
+except ConnectionRefusedError:
+    print("refused")
+except socket.timeout:
+    print("timeout")
+except OSError as e:
+    print("unreach" if e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EACCES, errno.EPERM) else "err:" + str(e.errno))
+"""
+
+
+def c_netns_deny(c):
+    leaked = []
+    for t in c["targets"]:
+        host, port = t.rsplit(":", 1)
+        host = host.strip("[]")
+        rc, out = sh(["ip", "netns", "exec", c["ns"], "python3", "-I", "-c", PROBE, host, port], timeout=15)
+        if out.strip() in ("open", "refused"):
+            leaked.append(f"{t}={out.strip()}")
+    if leaked:
+        return False, M("node.eye.deny_leak", targets=", ".join(leaked))
+    return True, M("node.eye.deny_ok", n=len(c['targets']))
+
+
+def c_cmd(c):
+    rc, out = sh(c["argv"], timeout=int(c.get("timeout", 30)))
+    tail = out.strip().splitlines()[-1] if out.strip() else ""
+    return rc == 0, (tail or M("node.eye.cmd_rc", rc=rc))[:150]
+
+
+KINDS = {"wg": c_wg, "systemd": c_systemd, "tcp_banner": c_tcp_banner, "http": c_http, "tls": c_tls,
+         "dns_a": c_dns_a, "watchdog": c_watchdog, "netns_routes": c_netns_routes,
+         "netns_deny": c_netns_deny, "cmd": c_cmd}
+
+
+def load():
+    with open(CONF, encoding="utf-8") as f:
+        conf = json.load(f)
+    checks = list(conf.get("checks", []))
+    for p in sorted(glob.glob(os.path.join(FRAG, "*.json"))):
+        with open(p, encoding="utf-8") as f:
+            for c in json.load(f).get("checks", []):
+                c.setdefault("source", os.path.basename(p))
+                checks.append(c)
+    return conf, checks
+
+
+def run_checks(checks):
+    res = []
+    for c in checks:
+        fn = KINDS.get(c.get("kind"))
+        if fn is None:
+            res.append((c, False, M("node.eye.unknown_kind", kind=repr(c.get('kind')))))
+            continue
+        try:
+            ok, msg = fn(c)
+        except Exception as e:  # noqa: BLE001 - a check must not crash the eye
+            ok, msg = False, M("node.eye.check_error", err=e)
+        res.append((c, ok, msg))
+    return res
+
+
+def gatus_push(conf, group, name, ok, msg):
+    g = conf.get("gatus") or {}
+    if not g.get("url"):
+        return
+    qs = {"success": "true" if ok else "false"}
+    if not ok:
+        qs["error"] = msg[:200]
+    url = f"{g['url']}/api/v1/endpoints/{gatus_key(group, name)}/external?" + urllib.parse.urlencode(qs)
+    req = urllib.request.Request(url, method="POST", data=b"",
+                                 headers={"Authorization": "Bearer " + read(g["token_file"])})
+    urllib.request.urlopen(req, timeout=5).close()
+
+
+def board_beat(conf):
+    b = conf.get("board") or {}
+    if not b.get("url"):
+        return M("node.eye.no_board")
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    writer = f"net:anchor-eye@{conf['node']}"
+    body = json.dumps({"boot_id": read("/proc/sys/kernel/random/boot_id"), "at": time.time()}).encode()
+    req = urllib.request.Request(f"{b['url']}/beat/{writer}", method="PUT", data=body,
+                                 headers={"Authorization": "Bearer " + read(b["token_file"]),
+                                          "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=8, context=ctx) as r:
+        return M("node.eye.beat", writer=writer, status=r.status)
+
+
+def main(argv):
+    if not argv or argv[0] not in ("run", "once"):
+        print(__doc__)
+        return 2
+    as_json = "--json" in argv
+    try:
+        conf, checks = load()
+    except (OSError, ValueError) as e:
+        print(M("node.eye.config_error", err=e), file=sys.stderr)
+        return 2
+    res = run_checks(checks)
+    failed = [f"{c['group']}/{c['name']}" for c, ok, _ in res if not ok]
+    summary = {"node": conf.get("node"), "at": int(time.time()), "total": len(res), "ok": len(res) - len(failed),
+               "failed": failed,
+               "checks": [{"group": c["group"], "name": c["name"], "ok": ok, "msg": msg,
+                           **({"source": c["source"]} if c.get("source") else {})} for c, ok, msg in res]}
+    if argv[0] == "run":
+        os.makedirs(STATE, exist_ok=True)
+        for c, ok, msg in res:
+            with open(os.path.join(STATE, f"{c['group']}__{c['name']}.state"), "w", encoding="utf-8") as f:
+                f.write(f"{'ok' if ok else 'fail'} {msg}\n")
+            try:
+                gatus_push(conf, c["group"], c["name"], ok, msg)
+            except OSError as e:
+                summary.setdefault("push_errors", []).append(f"{c['group']}/{c['name']}: {e}")
+        try:
+            summary["beat"] = board_beat(conf)
+        except OSError as e:
+            summary["beat"] = M("node.eye.beat_failed", err=e)
+        tmp = os.path.join(STATE, "summary.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(summary, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, os.path.join(STATE, "summary.json"))
+    if as_json:
+        print(json.dumps(summary, ensure_ascii=False, indent=1))
+    else:
+        for c, ok, msg in res:
+            print(f"{'ok  ' if ok else 'FAIL'} {c['group']}/{c['name']}: {msg}")
+        print(M("node.eye.total", ok=summary['ok'], total=summary['total'])
+              + (M("node.eye.total_failed", failed=', '.join(failed)) if failed else ""))
+    return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

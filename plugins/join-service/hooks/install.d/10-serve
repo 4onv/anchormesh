@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# join-service install: the unprivileged user of `anchormesh serve`, the state directory handed to it, the unit started
+# or restarted only when needed (a restart of `serve` takes babeld with it: the cluster transit through this anchor
+# stumbles for some seconds). ANCHOR_ROOT - node root prefix (test stand), empty on a node.
+#
+# `serve` is started: the first time; when the unit file changed in this apply (ANCHOR_CHANGED - the planes whose files
+# changed, given by apply.sh); when the product itself changed (join.exec and the libraries beside it: a fingerprint
+# of the code the running service was started from is kept in /var/lib/anchor-core/join-service.code); when the owner
+# of the state directory changed; when the service does not run.
+# `serve` is not started and the unit stays installed but disabled - the service would fail and restart in a loop:
+# no product on the node (join.exec) or no cluster state (cluster.json of the state directory). The state directory is
+# made here when the node has none yet (`anchormesh init`/`join` or a restore brings the state); the next apply starts
+# the service.
+set -euo pipefail
+. "${ANCHOR_MESSAGES:-/usr/local/lib/anchor-core/messages.sh}" 2>/dev/null || M() { echo "$1"; }
+U=$(jq -r '.join.user // "anchormesh"' "${ANCHOR_NODE_JSON:?}")
+S=$(jq -r '.join.state // "/etc/anchormesh"' "$ANCHOR_NODE_JSON")
+X=$(jq -r '.join.exec // "/opt/anchormesh/bin/anchormesh"' "$ANCHOR_NODE_JSON")
+UNIT=anchormesh-serve.service
+STAMP="${ANCHOR_ROOT:-}/var/lib/anchor-core/join-service.code"   # the code the service was started from
+# what the service runs: the product file and the libraries beside it (a build installed over a running service)
+P=$(dirname "$(dirname "$X")")
+fp=$({ sha256sum "$X" "$P"/lib/*.py 2>/dev/null || true; } | sha256sum | cut -c1-64)
+id "$U" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin \
+  --comment "anchormesh join service" "$U"
+# the state directory: made here when the node has none yet; the service user owns it, 0700
+was=$(stat -c '%u:%g' "$S" 2>/dev/null || echo none)
+install -d -m 0700 "$S"
+chown -R "$U:$U" "$S"
+# the options and the row of `up` stay root's: they name what root runs (anchor_up.read_trusted refuses others)
+for f in up.json row.json; do [ -f "$S/$f" ] && [ ! -L "$S/$f" ] && chown root:root "$S/$f"; done
+now=$(stat -c '%u:%g' "$S")
+# babel cluster (join.site_links): `serve` keeps the site links and runs babeld (Debian/Ubuntu package)
+if [ "$(jq -r '.join.site_links // empty | .prefix' "$ANCHOR_NODE_JSON")" != "" ] && ! command -v babeld >/dev/null; then
+  DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends babeld >/dev/null \
+    || { apt-get -qq update >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends babeld >/dev/null; }
+fi
+systemctl daemon-reload
+
+# nothing to run (no product on the node) or nothing to serve (no cluster state): the service is not started
+if [ ! -s "$X" ]; then
+  systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
+  M join_service.install.wait reason "$(M join_service.wait.no_product exec "$X")" state "$S"
+  exit 0
+fi
+if [ ! -s "$S/cluster.json" ]; then
+  systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
+  M join_service.install.wait reason "$(M join_service.wait.no_state state "$S")" state "$S"
+  exit 0
+fi
+systemctl enable "$UNIT" >/dev/null 2>&1
+
+need=0
+if ! systemctl is-active -q "$UNIT"; then
+  need=1
+else
+  case " ${ANCHOR_CHANGED:-} " in *" join-service "*) need=1 ;; esac
+  if [ "$was" != "$now" ]; then need=1; fi
+  if [ ! -s "$STAMP" ] || [ "$(cat "$STAMP")" != "$fp" ]; then need=1; fi
+fi
+if [ "$need" = 0 ]; then
+  M join_service.install.kept user "$U" state "$S"
+  exit 0
+fi
+systemctl restart "$UNIT"
+# active twice a second apart: not a start that fails at once (a restart loop is "active" for a moment)
+ok=0
+for _ in $(seq 1 40); do
+  if systemctl is-active -q "$UNIT"; then
+    sleep 1
+    systemctl is-active -q "$UNIT" && { ok=1; break; }
+  else
+    sleep 0.5
+  fi
+done
+if [ "$ok" = 0 ]; then
+  journalctl -u "$UNIT" -n 8 --no-pager >&2 2>/dev/null || true
+  M join_service.install.failed unit "$UNIT" state "$S" >&2
+  exit 1
+fi
+# the service runs this code now (an unwritable stamp only costs a restart at the next apply)
+if ! { install -d -m 0755 "$(dirname "$STAMP")" && printf '%s\n' "$fp" > "$STAMP" && chmod 0644 "$STAMP"; }; then
+  M join_service.install.stamp stamp "$STAMP" >&2 || true
+fi
+M join_service.install.ok user "$U" state "$S"

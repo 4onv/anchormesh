@@ -1,0 +1,11 @@
+# anchor-core: common monitoring slice of the anchor — pulse board, Gatus, eye. Memory and CPU ceiling,
+# so that monitoring does not eat the memory of a small node.
+[Unit]
+Description=anchor-core monitoring slice (board, Gatus, eye)
+Before=slices.target
+
+[Slice]
+MemoryAccounting=yes
+MemoryMax=160M
+CPUAccounting=yes
+CPUQuota=30%

@@ -1,0 +1,4 @@
+{
+ "sni_split.preflight.busy": "[preflight] door.sni_split: :443 держит не nginx — сначала переведи его на бэкенд {backend}. Узел не тронут:",
+ "sni_split.preflight.ok": "[preflight] door.sni_split: :443 свободен или у nginx, бэкенд — {backend}"
+}

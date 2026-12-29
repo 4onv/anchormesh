@@ -1,0 +1,35 @@
+name: "Bug report / Ошибка"
+description: "Describe an unexpected result with a minimal example. Можно отвечать на русском."
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Public issue. Use only synthetic examples. No addresses, credentials, raw logs or configuration dumps.
+        Только тестовые данные. Не прикладывайте адреса, секреты, исходные журналы или конфигурации.
+        [Private security report / Сообщить об уязвимости](https://github.com/egorchenkov/anchormesh/security/advisories/new)
+  - type: input
+    id: environment
+    attributes:
+      label: "Version, OS, architecture / Версия, ОС, архитектура"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: "Steps to reproduce / Как повторить"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "Expected result / Ожидаемый результат"
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: "Observed result / Что произошло"
+    validations:
+      required: true

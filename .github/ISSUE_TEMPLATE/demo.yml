@@ -1,0 +1,52 @@
+name: "Demo result / Результат демо"
+description: "Report a first run, repeat test or blocker. Можно отвечать на русском."
+title: "[Demo] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is public. No addresses, credentials, raw logs, configuration or customer data.
+        Не публикуйте адреса, секреты, журналы и конфигурации.
+        [Private security report / Сообщить об уязвимости](https://github.com/egorchenkov/anchormesh/security/advisories/new)
+  - type: input
+    id: release
+    attributes:
+      label: "AnchorMesh version or commit / Версия или коммит"
+      placeholder: "0.13.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: "Host OS, CPU architecture and Docker version / ОС хоста, архитектура и версия Docker"
+      placeholder: "Ubuntu 24.04, arm64, Docker 29"
+    validations:
+      required: true
+  - type: dropdown
+    id: attempt
+    attributes:
+      label: "Run / Запуск"
+      options:
+        - "First run / Первый запуск"
+        - "Repeat / Повтор"
+        - "Adapted lab / Свой стенд"
+    validations:
+      required: true
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: "Result / Результат"
+      options:
+        - "PASS"
+        - "FAIL"
+        - "Blocked before completion / Не удалось завершить"
+    validations:
+      required: true
+  - type: textarea
+    id: friction
+    attributes:
+      label: "What happened? / Что произошло?"
+      description: "First confusing or failing step, or what worked. Какой шаг вызвал вопрос или что удалось проверить?"
+      placeholder: "Both sites switched and returned. I needed help finding the cleanup command."
+    validations:
+      required: true

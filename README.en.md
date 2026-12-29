@@ -1,10 +1,10 @@
 # Anchormesh
 
-*[Русская версия](README.ru.md)* · [Project site](https://egorchenkov.github.io/anchormesh/)
+*[Русская версия](README.ru.md)* · [Project site](https://anchormesh.generalbrain.net/)
 
 Anchormesh joins sites (home or office LANs behind ordinary routers) into one private network through a few small
-public servers called **anchors**. Every anchor is the same node built from the same code, and the network keeps
-working when an anchor goes away. The command is `anchormesh`; a node of the backbone is an *anchor*, a member LAN is
+public servers called **anchors**. Every anchor is the same node built from the same code, and traffic can switch to another
+anchor if both sites can reach it. The command is `anchormesh`; a node of the backbone is an *anchor*, a member LAN is
 a *site*.
 
 There are **two paths into the network; for anchors they now meet in one data plane** (details:
@@ -27,7 +27,7 @@ License: [Apache-2.0](LICENSE).
 
 - **Identical anchors.** There is no special hub. Every anchor is installed on a clean Linux VPS from the same code
   and holds the same planes (carrier, monitoring, watchdog, firewall). Adding capacity or replacing a provider means
-  one more anchor, not a migration; losing one anchor costs a few seconds of re-routing, not the network.
+  one more anchor. Recovery time depends on routing and reachability.
 - **Joining by token** *(tested in containers only)*. `anchormesh init` creates a cluster on the first anchor,
   `anchormesh token` prints a single-use, short-lived token, `anchormesh join` on a clean node or site does the rest.
   Private keys are born on the node and never leave it, the token secret never travels over the network, nothing is
@@ -41,23 +41,28 @@ License: [Apache-2.0](LICENSE).
   plugins, wording and defaults live in a separate site settings directory, outside this repository.
 - **Never lose management.** Every push rollout arms a rollback timer for the firewall and sshd; only a new SSH login
   after the change disarms it. Foreign files on the node are never overwritten blindly. A hardware or soft watchdog
-  and `kernel.panic` are part of every rolled-out anchor. (Joining touches no firewall and arms no timer.)
+  and `kernel.panic` are part of every rolled-out anchor. The v2 site agent has its own filter and rollback timer.
 - **English and Russian.** All service texts come from catalogs: English by default, Russian included.
 
 ## Quick start: the demo on one machine
 
-Needs a Linux machine with `bash`, `python3`, docker (the script falls back to `sudo -n docker`) and a kernel with
-WireGuard (5.6+; check with `sudo modprobe wireguard`). The first run pulls the base images (`debian:trixie`, the
-OpenWrt 25.12 rootfs) and their packages to build two demo images; after that the demo itself contacts nothing
-outside the containers: every demo network is `--internal`. The demo shows the **joining path** (plain WireGuard
-over UDP, no firewall): it proves the mechanics in containers, not a production setup.
+Use a disposable Linux VM with Git, Bash, Python 3, WireGuard support and a local Docker
+Engine that permits `NET_ADMIN` in containers. If needed the script tries `sudo -n docker`.
+The first build downloads Debian trixie, the OpenWrt 25.12 rootfs and packages. All three demo
+networks are internal to Docker. Use a free prefix and run only one lab at a time.
+The test removes matching demo containers and networks at startup and at the end.
 
-```
-git clone <this repository> anchormesh && cd anchormesh
-demo/anchormesh-demo test        # the whole scenario, exit 0 only if every check passed (~1-2 min, images built once)
+```bash
+git clone --branch 0.13.0 --single-branch https://github.com/egorchenkov/anchormesh.git
+cd anchormesh
+export AMDEMO_PREFIX=am-lab-01
+demo/anchormesh-demo test
 ```
 
-The last line is `== result: PASS`; `down` leaves no demo containers or networks behind.
+The demo exercises token enrollment, WireGuard over UDP, the site filters and Babel routing.
+Expect `== result: PASS` and exit code 0. Images remain cached. If interrupted, use `down`
+with the same prefix in the same shell.
+[Report your result](https://github.com/egorchenkov/anchormesh/issues/new?template=demo.yml).
 
 Or step by step:
 
@@ -66,7 +71,7 @@ demo/anchormesh-demo up          # two anchors from clean systems, two sites (De
 demo/anchormesh-demo status      # members as anchor-2 and both sites see them
 demo/anchormesh-demo failover    # stop anchor-1 under a continuous ping; the sites move to anchor-2
 demo/anchormesh-demo restore     # anchor-1 is back; the sites return to it
-demo/anchormesh-demo down        # remove everything the demo created
+demo/anchormesh-demo down        # remove demo containers and networks
 ```
 
 What it shows is described in [demo/README.md](demo/README.md).

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: "Report a vulnerability privately / Закрытый отчёт об уязвимости"
+    url: https://github.com/egorchenkov/anchormesh/security/advisories/new
+    about: "Keep security details out of public issues. Не раскрывайте детали публично."

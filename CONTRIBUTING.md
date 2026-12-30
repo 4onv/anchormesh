@@ -25,6 +25,9 @@ help someone get a first working route. English and Russian are welcome.
 4. From the project root, run the checks that cover the change. Record the commands, results
    and any skipped checks in the pull request.
 
+Run `python3 tests/quick-start-links-test.py` to check local file links on the landing
+page and through both quick starts. It runs offline with the Python 3 standard library.
+
 For a documentation fix, follow the changed instructions, check both languages and run
 `git diff --check`. A small offline smoke test for code changes on Linux is:
 
@@ -41,6 +44,10 @@ lists test environments and prerequisites.
 Use only material you can contribute under the [Apache-2.0 license](LICENSE).
 
 ## По-русски
+
+Команда `python3 tests/quick-start-links-test.py` проверяет локальные ссылки на файлы в
+`README.md` и в обоих руководствах до конца раздела быстрого старта. Достаточно стандартной
+библиотеки Python 3, доступ к сети не нужен.
 
 Можно начать с [отчёта о демо](https://github.com/egorchenkov/anchormesh/issues/new?template=demo.yml)
 или исправления одной инструкции. Для правки создайте ветку от `main` в своём форке.
